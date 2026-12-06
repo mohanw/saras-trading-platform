@@ -73,8 +73,36 @@ ALTER TABLE trade_queue
     )) NOT VALID;
 ALTER TABLE trade_queue VALIDATE CONSTRAINT ck_trade_queue_status;
 
-CREATE UNIQUE INDEX IF NOT EXISTS ux_trade_queue_execution_order
-    ON trade_queue (execution_order_id);
+-- Legacy queue writers did not guarantee one row per execution order.
+-- Preserve duplicates, but quarantine all duplicate active rows except one
+-- (prefer the row that already has a broker order id). Never auto-retry them.
+WITH ranked_active_rows AS (
+    SELECT
+        id,
+        ROW_NUMBER() OVER (
+            PARTITION BY execution_order_id
+            ORDER BY (broker_order_id IS NOT NULL) DESC, queued_at ASC, id ASC
+        ) AS row_number
+    FROM trade_queue
+    WHERE status IN ('queued', 'batched', 'executing', 'submitted', 'partially_filled')
+)
+UPDATE trade_queue AS queue_row
+SET status = 'reconciliation_required',
+    error_message = COALESCE(
+        queue_row.error_message,
+        'Duplicate legacy queue row. Manual broker reconciliation required; automatic retry disabled.'
+    ),
+    lease_expires_at = NULL,
+    execution_completed_at = NOW()
+FROM ranked_active_rows
+WHERE queue_row.id = ranked_active_rows.id
+  AND ranked_active_rows.row_number > 1;
+
+DROP INDEX IF EXISTS ux_trade_queue_execution_order;
+CREATE UNIQUE INDEX IF NOT EXISTS ux_trade_queue_execution_order_active
+    ON trade_queue (execution_order_id)
+    WHERE status IN ('queued', 'batched', 'executing', 'submitted', 'partially_filled');
+
 CREATE INDEX IF NOT EXISTS ix_trade_queue_due
     ON trade_queue (status, scheduled_execution_at, queued_at)
     WHERE status = 'queued';
