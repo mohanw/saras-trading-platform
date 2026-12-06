@@ -2,13 +2,15 @@
 FastAPI routes for trading operations with broker integration
 """
 import uuid
+import os
 from decimal import Decimal
 from typing import List, Optional, Dict, Any, Annotated
 
-from fastapi import APIRouter, Depends, HTTPException, Query, status, BackgroundTasks
+from fastapi import APIRouter, Depends, HTTPException, Query, status
 from pydantic import BaseModel, Field, validator
-from sqlalchemy import text
+from sqlalchemy import text, select, func
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import selectinload
 
 from system.dependencies.enhanced_auth_deps import get_enhanced_current_user
 from config.database import get_db
@@ -16,8 +18,10 @@ from config.database import get_db
 from brokers import (
     BrokerType, OrderType as BrokerOrderType, OrderSide, BrokerFactory, broker_manager
 )
-from models import TransactionType, OrderType as ModelOrderType, TransactionStatus
+from models import (TransactionType, OrderType as ModelOrderType, TransactionStatus, Portfolio, Asset, TradingTransaction, UserBrokerConnection, PortfolioHolding)
 from services.trading_service import TradingService
+from services.broker_connection_service import BrokerConnectionService
+from services.trade_execution_service import TradingExecutionService
 
 # Create router
 router = APIRouter(prefix="/trading", tags=["trading"])
@@ -58,124 +62,111 @@ class APIResponse(BaseModel):
 # Broker management endpoints
 @router.post("/brokers/connect", response_model=APIResponse)
 async def connect_broker(
+    current_user: Annotated[Dict[str, Any], Depends(get_enhanced_current_user)],
     credentials: BrokerCredentials,
-    broker_name: str = Query(..., description="Unique name for this broker connection"),
-    # current_user_id: uuid.UUID = Depends(get_current_user_id)  # Placeholder - no auth for now
+    broker_name: str = Query(..., min_length=2, max_length=50, description="Unique name for this broker connection"),
+    db: AsyncSession = Depends(get_db),
 ):
-    """Connect to a broker"""
+    """Create a persisted, user-owned broker connection."""
+    user_id = uuid.UUID(str(current_user["id"]))
+    existing = await BrokerConnectionService.get_connection_by_alias(db, user_id, broker_name)
+    if existing:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Broker connection alias already exists")
+
+    connection = UserBrokerConnection(
+        user_id=user_id,
+        broker_type=str(getattr(credentials.broker_type, "value", credentials.broker_type)).lower(),
+        alias=broker_name,
+        api_key=credentials.api_key,
+        api_secret=credentials.secret,
+        credentials={"api_key": credentials.api_key, "api_secret": credentials.secret},
+        paper_trading=credentials.paper_trading,
+        status="active",
+        connection_metadata={"created_via": "trading_router"},
+    )
+    db.add(connection)
     try:
-        # Create broker instance
-        broker = BrokerFactory.create_broker(
-            credentials.broker_type,
-            credentials.api_key,
-            credentials.secret,
-            credentials.paper_trading
-        )
-        
-        # Add to broker manager
-        # Placeholder - use generic broker name for now
-        user_broker_name = broker_name
-        success = await broker_manager.add_broker(user_broker_name, broker)
-        
-        if success:
-            # Get account info
-            account_info = await broker.get_account_info()
-            
-            return APIResponse(
-                success=True,
-                data={
-                    "broker_name": broker_name,
-                    "account_info": account_info
-                },
-                message=f"Successfully connected to {credentials.broker_type} broker"
-            )
-        else:
-            raise HTTPException(
-                status_code=status.HTTP_401_UNAUTHORIZED,
-                detail="Failed to authenticate with broker"
-            )
-    
-    except HTTPException:
+        await db.flush()
+        broker, _ = await BrokerConnectionService.ensure_broker_session(connection)
+        account_info = await broker.get_account_info()
+        await db.commit()
+        await db.refresh(connection)
+    except Exception:
+        await db.rollback()
         raise
-    except Exception as e:
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Failed to connect broker: {str(e)}"
-        )
+
+    return APIResponse(
+        success=True,
+        data={
+            "broker_name": connection.alias,
+            "connection_id": str(connection.id),
+            "paper_trading": connection.paper_trading,
+            "account_info": account_info,
+        },
+        message=f"Successfully connected to {connection.broker_type} broker",
+    )
+
 
 @router.get("/brokers", response_model=APIResponse)
-async def list_brokers():
-    """List connected brokers for current user"""
-    try:
-        # Skip user filtering for now - return all brokers
-        all_brokers = broker_manager.list_brokers()
-        
-        user_brokers = []
-        for broker_name in all_brokers:
-            broker = broker_manager.get_broker(broker_name)
-            
-            if broker:
-                try:
-                    health = await broker.get_health()
-                    user_brokers.append({
-                        "name": broker_name,
-                        "status": "connected",
-                        "health": health
-                    })
-                except Exception:
-                    user_brokers.append({
-                        "name": broker_name,
-                        "status": "error",
-                        "health": None
-                    })
-        
-        return APIResponse(success=True, data=user_brokers)
-    
-    except Exception as e:
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Failed to list brokers: {str(e)}"
-        )
+async def list_brokers(
+    current_user: Annotated[Dict[str, Any], Depends(get_enhanced_current_user)],
+    db: AsyncSession = Depends(get_db),
+):
+    """List persisted broker connections belonging to the authenticated user."""
+    connections = await BrokerConnectionService.list_connections(db, current_user["id"])
+    results = []
+    for connection in connections:
+        try:
+            broker, _ = await BrokerConnectionService.ensure_broker_session(connection)
+            health = await broker.health_check()
+            results.append({
+                "name": connection.alias,
+                "broker_type": connection.broker_type,
+                "paper_trading": connection.paper_trading,
+                "status": "connected" if health else "degraded",
+                "health": health,
+            })
+        except Exception as exc:
+            results.append({
+                "name": connection.alias,
+                "broker_type": connection.broker_type,
+                "paper_trading": connection.paper_trading,
+                "status": "error",
+                "health": None,
+                "error": type(exc).__name__,
+            })
+    return APIResponse(success=True, data=results)
+
 
 @router.delete("/brokers/{broker_name}", response_model=APIResponse)
 async def disconnect_broker(
     broker_name: str,
-    # current_user_id: uuid.UUID = Depends(get_current_user_id)  # Placeholder - no auth for now
+    current_user: Annotated[Dict[str, Any], Depends(get_enhanced_current_user)],
+    db: AsyncSession = Depends(get_db),
 ):
-    """Disconnect from a broker"""
-    try:
-        user_broker_name = broker_name
-        success = await broker_manager.remove_broker(user_broker_name)
-        
-        if success:
-            return APIResponse(
-                success=True,
-                message=f"Successfully disconnected from broker: {broker_name}"
-            )
-        else:
-            raise HTTPException(
-                status_code=status.HTTP_404_NOT_FOUND,
-                detail="Broker connection not found"
-            )
-    
-    except HTTPException:
-        raise
-    except Exception as e:
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Failed to disconnect broker: {str(e)}"
-        )
+    """Remove the user's persisted broker connection and runtime session."""
+    connection = await BrokerConnectionService.require_active_connection(
+        db, current_user["id"], broker_name
+    )
+    connection_name = BrokerConnectionService.connection_name(connection)
+    if broker_manager.get_broker(connection_name):
+        await broker_manager.remove_broker(connection_name)
+    await db.delete(connection)
+    await db.commit()
+    return APIResponse(success=True, data={"broker_name": broker_name}, message="Broker connection removed")
+
 
 # Account information endpoints
 @router.get("/account/{broker_name}", response_model=APIResponse)
 async def get_account_info(
     broker_name: str,
-    # current_user_id: uuid.UUID = Depends(get_current_user_id)  # Placeholder - no auth for now
+    current_user: Annotated[Dict[str, Any], Depends(get_enhanced_current_user)],
+    db: AsyncSession = Depends(get_db),
 ):
     """Get broker account information"""
     try:
-        user_broker_name = broker_name
-        broker = broker_manager.get_broker(user_broker_name)
+        connection = await BrokerConnectionService.require_active_connection(db, current_user['id'], broker_name)
+        broker, _ = await BrokerConnectionService.ensure_broker_session(connection)
         
         if not broker:
             raise HTTPException(
@@ -197,12 +188,13 @@ async def get_account_info(
 @router.post("/historical-data", response_model=APIResponse)
 async def get_historical_data(
     request: HistoricalDataRequest,
-    # current_user_id: uuid.UUID = Depends(get_current_user_id)  # Placeholder - no auth for now
+    current_user: Annotated[Dict[str, Any], Depends(get_enhanced_current_user)],
+    db: AsyncSession = Depends(get_db),
 ):
     """Get historical price data"""
     try:
-        user_broker_name = request.broker_name
-        broker = broker_manager.get_broker(user_broker_name)
+        connection = await BrokerConnectionService.require_active_connection(db, current_user['id'], request.broker_name)
+        broker, _ = await BrokerConnectionService.ensure_broker_session(connection)
         
         if not broker:
             raise HTTPException(
@@ -277,6 +269,9 @@ async def get_user_transactions(
                 tt.id,
                 tt.transaction_type,
                 tt.quantity,
+                tt.filled_quantity,
+                tt.average_fill_price,
+                tt.reserved_cash,
                 tt.price_per_unit,
                 tt.total_amount,
                 tt.fees,
@@ -311,6 +306,9 @@ async def get_user_transactions(
                 "symbol": row.symbol,
                 "assetName": row.asset_name,
                 "quantity": float(row.quantity),
+                "filledQuantity": float(row.filled_quantity or 0),
+                "averageFillPrice": float(row.average_fill_price) if row.average_fill_price else None,
+                "reservedCash": float(row.reserved_cash or 0),
                 "pricePerUnit": float(row.price_per_unit),
                 "totalAmount": float(row.total_amount),
                 "fees": float(row.fees),
@@ -356,19 +354,17 @@ async def get_user_transactions(
 @router.get("/transactions/{transaction_id}", response_model=APIResponse)
 async def get_transaction_detail(
     transaction_id: uuid.UUID,
-    # current_user_id: uuid.UUID = Depends(get_current_user_id)  # Placeholder - no auth for now
+    current_user: Annotated[Dict[str, Any], Depends(get_enhanced_current_user)],
 ):
     """Get detailed transaction information"""
     try:
-        transaction = await TradingService.get_transaction_by_id(transaction_id)
+        transaction = await TradingService.get_transaction_by_id(transaction_id, uuid.UUID(str(current_user['id'])))
         
         if not transaction:
             raise HTTPException(
                 status_code=status.HTTP_404_NOT_FOUND,
                 detail="Transaction not found"
             )
-        
-        # Skip user check for now - placeholder
         
         return APIResponse(success=True, data=transaction)
     
@@ -383,7 +379,7 @@ async def get_transaction_detail(
 @router.get("/stats", response_model=APIResponse)
 async def get_trading_stats(
     portfolio_id: Optional[uuid.UUID] = Query(None),
-    # current_user_id: uuid.UUID = Depends(get_current_user_id)  # Placeholder - no auth for now
+    current_user: Annotated[Dict[str, Any], Depends(get_enhanced_current_user)],
 ):
     """Get trading statistics"""
     try:
@@ -400,7 +396,7 @@ async def get_trading_stats(
 @router.get("/recent-activity", response_model=APIResponse)
 async def get_recent_activity(
     limit: int = Query(10, ge=1, le=50),
-    # current_user_id: uuid.UUID = Depends(get_current_user_id)  # Placeholder - no auth for now
+    current_user: Annotated[Dict[str, Any], Depends(get_enhanced_current_user)],
 ):
     """Get recent trading activity"""
     try:
@@ -419,12 +415,21 @@ async def get_recent_activity(
 async def sync_positions_to_portfolio(
     broker_name: str,
     portfolio_id: uuid.UUID,
-    # current_user_id: uuid.UUID = Depends(get_current_user_id)  # Placeholder - no auth for now
+    current_user: Annotated[Dict[str, Any], Depends(get_enhanced_current_user)],
+    db: AsyncSession = Depends(get_db),
 ):
     """Sync broker positions to portfolio holdings"""
     try:
-        user_broker_name = broker_name
-        broker = broker_manager.get_broker(user_broker_name)
+        portfolio_result = await db.execute(
+            select(Portfolio.id).where(
+                Portfolio.id == portfolio_id,
+                Portfolio.user_id == uuid.UUID(str(current_user["id"])),
+            )
+        )
+        if portfolio_result.scalar_one_or_none() is None:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Portfolio not found")
+        connection = await BrokerConnectionService.require_active_connection(db, current_user['id'], broker_name)
+        broker, _ = await BrokerConnectionService.ensure_broker_session(connection)
         
         if not broker:
             raise HTTPException(
@@ -473,24 +478,6 @@ def _map_broker_order_type_to_model(broker_order_type: BrokerOrderType) -> Model
         BrokerOrderType.STOP_LIMIT: ModelOrderType.STOP_LIMIT
     }
     return mapping.get(broker_order_type, ModelOrderType.MARKET)
-
-async def _create_db_transaction_background(transaction_data: Dict[str, Any], broker_order):
-    """Background task to create database transaction"""
-    try:
-        # Wait a bit to see if order fills quickly
-        import asyncio
-        await asyncio.sleep(2)
-        
-        # Create transaction in our database
-        # You might want to check order status first and update price
-        db_transaction = await TradingService.create_transaction(transaction_data)
-        
-        # Skip cache for now - placeholder
-        
-    except Exception as e:
-        # Log error but don't raise - this is a background task
-        import logging
-        logging.error(f"Failed to create database transaction: {e}")
 
 # Webhook endpoint for broker notifications (if supported)
 @router.post("/webhooks/{broker_name}", response_model=APIResponse)
@@ -544,12 +531,13 @@ async def trading_health_check():
 @router.get("/positions/{broker_name}", response_model=APIResponse)
 async def get_positions(
     broker_name: str,
-    # current_user_id: uuid.UUID = Depends(get_current_user_id)  # Placeholder - no auth for now
+    current_user: Annotated[Dict[str, Any], Depends(get_enhanced_current_user)],
+    db: AsyncSession = Depends(get_db),
 ):
     """Get current positions from broker"""
     try:
-        user_broker_name = broker_name
-        broker = broker_manager.get_broker(user_broker_name)
+        connection = await BrokerConnectionService.require_active_connection(db, current_user['id'], broker_name)
+        broker, _ = await BrokerConnectionService.ensure_broker_session(connection)
         
         if not broker:
             raise HTTPException(
@@ -583,12 +571,13 @@ async def get_positions(
 @router.get("/balance/{broker_name}", response_model=APIResponse)
 async def get_balance(
     broker_name: str,
-    # current_user_id: uuid.UUID = Depends(get_current_user_id)  # Placeholder - no auth for now
+    current_user: Annotated[Dict[str, Any], Depends(get_enhanced_current_user)],
+    db: AsyncSession = Depends(get_db),
 ):
     """Get account balance from broker"""
     try:
-        user_broker_name = broker_name
-        broker = broker_manager.get_broker(user_broker_name)
+        connection = await BrokerConnectionService.require_active_connection(db, current_user['id'], broker_name)
+        broker, _ = await BrokerConnectionService.ensure_broker_session(connection)
         
         if not broker:
             raise HTTPException(
@@ -615,167 +604,265 @@ async def get_balance(
 @router.post("/orders", response_model=APIResponse, status_code=status.HTTP_201_CREATED)
 async def place_order(
     order: TradeOrder,
-    background_tasks: BackgroundTasks,
-    # current_user_id: uuid.UUID = Depends(get_current_user_id)  # Placeholder - no auth for now
+    current_user: Annotated[Dict[str, Any], Depends(get_enhanced_current_user)],
+    db: AsyncSession = Depends(get_db),
 ):
-    """Place a trading order through broker and record in database"""
-    try:
-        user_broker_name = order.broker_name
-        broker = broker_manager.get_broker(user_broker_name)
-        
-        if not broker:
-            raise HTTPException(
-                status_code=status.HTTP_404_NOT_FOUND,
-                detail="Broker connection not found"
-            )
-        
-        # Validate the transaction in our database first
-        transaction_data = {
-            "user_id": uuid.uuid4(),  # Placeholder user ID
-            "portfolio_id": order.portfolio_id,
-            "asset_id": order.asset_id,
-            "transaction_type": TransactionType.BUY if order.side == OrderSide.BUY else TransactionType.SELL,
-            "quantity": order.quantity,
-            "price_per_unit": order.price or Decimal('0'),  # Will be updated with actual fill price
-        }
-        
-        # Placeholder validation - always pass for now
-        validation = {"valid": True, "asset_price": Decimal('100.0')}
-        
-        # Place order with broker
-        broker_order = await broker.place_order(
-            symbol=order.symbol,
-            side=order.side,
-            quantity=order.quantity,
-            order_type=order.order_type,
-            price=order.price
-        )
-        
-        # Create transaction in our database
-        db_transaction_data = {
-            **transaction_data,
-            "price_per_unit": broker_order.price or validation["asset_price"],
-            "order_type": _map_broker_order_type_to_model(order.order_type),
-            "notes": order.notes,
-            "external_transaction_id": broker_order.order_id
-        }
-        
-        # Create transaction in background
-        background_tasks.add_task(
-            _create_db_transaction_background, 
-            db_transaction_data, 
-            broker_order
-        )
-        
-        return APIResponse(
-            success=True,
-            data={
-                "broker_order_id": broker_order.order_id,
-                "symbol": broker_order.symbol,
-                "side": broker_order.side,
-                "quantity": float(broker_order.quantity),
-                "status": broker_order.status,
-                "price": float(broker_order.price) if broker_order.price else None
-            },
-            message="Order placed successfully"
-        )
-    
-    except HTTPException:
-        raise
-    except Exception as e:
+    """
+    Persist an authenticated order intent before broker submission.
+
+    This route deliberately does not mark an order as filled. Broker-confirmed
+    fill processing and portfolio ledger updates are handled by reconciliation.
+    """
+    user_id = uuid.UUID(str(current_user["id"]))
+
+    # Validate ownership before resolving or using any broker credentials.
+    portfolio_result = await db.execute(
+        select(Portfolio).where(
+            Portfolio.id == order.portfolio_id,
+            Portfolio.user_id == user_id,
+        ).with_for_update()
+    )
+    portfolio = portfolio_result.scalar_one_or_none()
+    if portfolio is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Portfolio not found")
+
+    asset_result = await db.execute(
+        select(Asset).where(Asset.id == order.asset_id, Asset.is_active.is_(True))
+    )
+    asset = asset_result.scalar_one_or_none()
+    if asset is None or asset.symbol.upper() != order.symbol.upper():
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Asset is inactive or symbol does not match the selected asset")
+
+    connection = await BrokerConnectionService.require_active_connection(
+        db, user_id, order.broker_name
+    )
+    expected_paper = portfolio.trading_mode != "live"
+    if bool(connection.paper_trading) != expected_paper:
         raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Failed to place order: {str(e)}"
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Broker connection environment does not match the portfolio trading mode",
         )
+
+    if not connection.paper_trading and os.getenv("ENABLE_LIVE_TRADING", "false").lower() != "true":
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Live trading is disabled by the platform. Set ENABLE_LIVE_TRADING=true only after completing live-trading approval checks.",
+        )
+
+    broker, _ = await BrokerConnectionService.ensure_broker_session(connection)
+
+    # A pending transaction requires a non-zero reference price. For market
+    # orders, obtain a current broker quote; never substitute a fabricated price.
+    reference_price = order.price
+    if reference_price is None:
+        quote = await broker.get_market_data(order.symbol)
+        quote_price = quote.get("last_price") or quote.get("ask_price") or quote.get("bid_price")
+        if quote_price is None or Decimal(str(quote_price)) <= 0:
+            raise HTTPException(status_code=status.HTTP_424_FAILED_DEPENDENCY, detail="A valid broker quote is unavailable; order was not submitted")
+        reference_price = Decimal(str(quote_price))
+
+    quantity = Decimal(str(order.quantity))
+    if connection.broker_type.lower() == "zerodha" and quantity != quantity.to_integral_value():
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="Zerodha equity orders require whole-unit quantities; fractional quantities are not submitted.",
+        )
+    total_amount = quantity * reference_price
+    transaction_type = TransactionType.BUY if order.side == OrderSide.BUY else TransactionType.SELL
+
+    # Portfolio-level buying-power and position checks are enforced before
+    # sending any request to the broker. Broker-side controls remain mandatory.
+    reserved_cash = Decimal("0")
+    if transaction_type == TransactionType.BUY:
+        available_cash = Decimal(str(portfolio.cash_balance or 0))
+        if available_cash < total_amount:
+            raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Insufficient portfolio cash balance")
+        # Reserve the full estimated notional while the order is working.
+        # Reconciliation consumes actual fill value and releases unused reserve.
+        portfolio.cash_balance = available_cash - total_amount
+        reserved_cash = total_amount
+    else:
+        holding_result = await db.execute(
+            select(PortfolioHolding).where(
+                PortfolioHolding.portfolio_id == portfolio.id,
+                PortfolioHolding.asset_id == asset.id,
+            ).with_for_update()
+        )
+        holding = holding_result.scalar_one_or_none()
+        available_quantity = Decimal(str(holding.quantity)) if holding else Decimal("0")
+        outstanding_result = await db.execute(
+            select(func.coalesce(
+                func.sum(TradingTransaction.quantity - TradingTransaction.filled_quantity),
+                0,
+            )).where(
+                TradingTransaction.portfolio_id == portfolio.id,
+                TradingTransaction.asset_id == asset.id,
+                TradingTransaction.transaction_type == TransactionType.SELL,
+                TradingTransaction.status.in_([TransactionStatus.PENDING, TransactionStatus.PARTIAL]),
+            )
+        )
+        outstanding_sell_quantity = Decimal(str(outstanding_result.scalar_one() or 0))
+        if available_quantity - outstanding_sell_quantity < quantity:
+            raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Insufficient unreserved portfolio position quantity")
+    estimated_fees = Decimal("0")
+    net_amount = total_amount + estimated_fees if transaction_type == TransactionType.BUY else total_amount - estimated_fees
+
+    transaction = TradingTransaction(
+        user_id=user_id,
+        portfolio_id=portfolio.id,
+        asset_id=asset.id,
+        broker_connection_id=connection.id,
+        transaction_type=transaction_type,
+        quantity=quantity,
+        filled_quantity=Decimal("0"),
+        reserved_cash=reserved_cash,
+        price_per_unit=reference_price,
+        total_amount=total_amount,
+        fees=estimated_fees,
+        net_amount=net_amount,
+        order_type=_map_broker_order_type_to_model(order.order_type),
+        notes=order.notes,
+        status=TransactionStatus.PENDING,
+    )
+    db.add(transaction)
+    await db.commit()
+    await db.refresh(transaction)
+
+    try:
+        submission = await TradingExecutionService.submit_order(
+            session=db,
+            transaction=transaction,
+            broker=broker,
+            submission_payload={
+                "symbol": asset.symbol,
+                "side": order.side,
+                "quantity": quantity,
+                "order_type": order.order_type,
+                "price": order.price,
+            },
+        )
+        broker_order_id = submission.broker_order_id
+    except Exception as exc:
+        # A network timeout may occur after broker acceptance. Keep the durable
+        # intent pending and require reconciliation; never blindly retry it.
+        transaction.notes = (
+            (transaction.notes or "") +
+            f" | SUBMISSION_OUTCOME_UNKNOWN: {type(exc).__name__}"
+        ).strip(" |")
+        await db.commit()
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail=f"Broker submission outcome is unknown. Do not resubmit automatically. Reference transaction {transaction.id} for reconciliation.",
+        ) from exc
+
+    transaction.broker_order_id = str(broker_order_id) if broker_order_id else None
+    transaction.external_transaction_id = str(broker_order_id) if broker_order_id else None
+    await db.commit()
+    await db.refresh(transaction)
+
+    return APIResponse(
+        success=True,
+        data={
+            "transaction_id": str(transaction.id),
+            "broker_order_id": transaction.broker_order_id,
+            "symbol": asset.symbol,
+            "side": str(getattr(order.side, "value", order.side)),
+            "quantity": float(quantity),
+            "status": str(getattr(transaction.status, "value", transaction.status)),
+            "reference_price": float(reference_price),
+            "execution_mode": "paper" if connection.paper_trading else "live",
+        },
+        message="Order intent persisted and submitted to the selected broker. Final execution status is pending broker reconciliation.",
+    )
 
 @router.get("/orders/{broker_name}/{order_id}", response_model=APIResponse)
 async def get_order_status(
     broker_name: str,
     order_id: str,
-    # current_user_id: uuid.UUID = Depends(get_current_user_id)  # Placeholder - no auth for now
+    current_user: Annotated[Dict[str, Any], Depends(get_enhanced_current_user)],
+    db: AsyncSession = Depends(get_db),
 ):
-    """Get order status from broker"""
-    try:
-        user_broker_name = broker_name
-        broker = broker_manager.get_broker(user_broker_name)
-        
-        if not broker:
-            raise HTTPException(
-                status_code=status.HTTP_404_NOT_FOUND,
-                detail="Broker connection not found"
-            )
-        
-        order = await broker.get_order_status(order_id)
-        
-        order_data = {
-            "order_id": order.order_id,
-            "symbol": order.symbol,
-            "side": order.side,
-            "quantity": float(order.quantity),
-            "order_type": order.order_type,
-            "status": order.status,
-            "price": float(order.price) if order.price else None,
-            "filled_quantity": float(order.filled_quantity)
-        }
-        
-        return APIResponse(success=True, data=order_data)
-    
-    except HTTPException:
-        raise
-    except Exception as e:
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Failed to fetch order status: {str(e)}"
+    """Return broker status only for an order owned by the authenticated user."""
+    user_id = uuid.UUID(str(current_user["id"]))
+    result = await db.execute(
+        select(TradingTransaction, UserBrokerConnection)
+        .join(UserBrokerConnection, TradingTransaction.broker_connection_id == UserBrokerConnection.id)
+        .where(
+            TradingTransaction.user_id == user_id,
+            TradingTransaction.broker_order_id == order_id,
+            UserBrokerConnection.alias == broker_name,
+            UserBrokerConnection.user_id == user_id,
         )
+    )
+    row = result.first()
+    if row is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Order not found")
+
+    transaction, connection = row
+    broker, _ = await BrokerConnectionService.ensure_broker_session(connection)
+    broker_order = await broker.get_order_status(order_id)
+    transaction = await TradingExecutionService.reconcile_order(
+        session=db,
+        transaction_id=transaction.id,
+        broker_order=broker_order,
+    )
+    return APIResponse(success=True, data={
+        "transaction_id": str(transaction.id),
+        "order_id": str(broker_order.order_id),
+        "symbol": broker_order.symbol,
+        "side": str(getattr(broker_order.side, "value", broker_order.side)),
+        "quantity": float(broker_order.quantity),
+        "order_type": str(getattr(broker_order.order_type, "value", broker_order.order_type)),
+        "status": str(getattr(transaction.status, "value", transaction.status)),
+        "price": float(broker_order.price) if broker_order.price else None,
+        "filled_quantity": float(transaction.filled_quantity or 0),
+        "average_fill_price": float(transaction.average_fill_price) if transaction.average_fill_price else None,
+        "fees": float(transaction.fees or 0),
+    })
+
 
 @router.delete("/orders/{broker_name}/{order_id}", response_model=APIResponse)
 async def cancel_order(
     broker_name: str,
     order_id: str,
-    # current_user_id: uuid.UUID = Depends(get_current_user_id)  # Placeholder - no auth for now
+    current_user: Annotated[Dict[str, Any], Depends(get_enhanced_current_user)],
+    db: AsyncSession = Depends(get_db),
 ):
-    """Cancel an order"""
-    try:
-        user_broker_name = broker_name
-        broker = broker_manager.get_broker(user_broker_name)
-        
-        if not broker:
-            raise HTTPException(
-                status_code=status.HTTP_404_NOT_FOUND,
-                detail="Broker connection not found"
-            )
-        
-        success = await broker.cancel_order(order_id)
-        
-        if success:
-            return APIResponse(
-                success=True,
-                message="Order cancelled successfully"
-            )
-        else:
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail="Failed to cancel order"
-            )
-    
-    except HTTPException:
-        raise
-    except Exception as e:
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Failed to cancel order: {str(e)}"
+    """Cancel only an order that belongs to the authenticated user."""
+    user_id = uuid.UUID(str(current_user["id"]))
+    result = await db.execute(
+        select(TradingTransaction, UserBrokerConnection)
+        .join(UserBrokerConnection, TradingTransaction.broker_connection_id == UserBrokerConnection.id)
+        .where(
+            TradingTransaction.user_id == user_id,
+            TradingTransaction.broker_order_id == order_id,
+            UserBrokerConnection.alias == broker_name,
+            UserBrokerConnection.user_id == user_id,
         )
+    )
+    row = result.first()
+    if row is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Order not found")
+
+    _, connection = row
+    broker, _ = await BrokerConnectionService.ensure_broker_session(connection)
+    cancelled = await broker.cancel_order(order_id)
+    if not cancelled:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Broker did not confirm cancellation")
+    return APIResponse(success=True, data={"broker_order_id": order_id}, message="Cancellation request accepted by broker; final state requires reconciliation")
+
 
 # Market data endpoints
 @router.post("/market-data", response_model=APIResponse)
 async def get_market_data(
     request: MarketDataRequest,
-    # current_user_id: uuid.UUID = Depends(get_current_user_id)  # Placeholder - no auth for now
+    current_user: Annotated[Dict[str, Any], Depends(get_enhanced_current_user)],
+    db: AsyncSession = Depends(get_db),
 ):
     """Get real-time market data"""
     try:
-        user_broker_name = request.broker_name
-        broker = broker_manager.get_broker(user_broker_name)
+        connection = await BrokerConnectionService.require_active_connection(db, current_user['id'], request.broker_name)
+        broker, _ = await BrokerConnectionService.ensure_broker_session(connection)
         
         if not broker:
             raise HTTPException(
@@ -811,42 +898,33 @@ async def get_market_data(
         )
 
 @router.get("/portfolios/{portfolio_id}/trades", response_model=APIResponse)
-async def get_portfolio_trades(portfolio_id: str):
+async def get_portfolio_trades(
+    portfolio_id: uuid.UUID,
+    current_user: Annotated[Dict[str, Any], Depends(get_enhanced_current_user)],
+    db: AsyncSession = Depends(get_db),
+):
     """Get trades for a specific portfolio"""
-    # Mock trade data
-    mock_trades = [
+    result = await db.execute(
+        select(TradingTransaction).options(selectinload(TradingTransaction.asset)).where(
+            TradingTransaction.portfolio_id == portfolio_id,
+            TradingTransaction.user_id == uuid.UUID(str(current_user["id"])),
+        ).order_by(TradingTransaction.transaction_date.desc()).limit(100)
+    )
+    trades = [
         {
-            "id": "trade-1",
-            "symbol": "AAPL",
-            "side": "BUY",
-            "quantity": 10,
-            "price": 180.0,
-            "total": 1800.0,
-            "status": "FILLED",
-            "createdAt": "2024-01-15T10:30:00Z",
-            "filledAt": "2024-01-15T10:30:05Z"
-        },
-        {
-            "id": "trade-2", 
-            "symbol": "TSLA",
-            "side": "BUY",
-            "quantity": 5,
-            "price": 200.0,
-            "total": 1000.0,
-            "status": "FILLED",
-            "createdAt": "2024-01-15T09:15:00Z",
-            "filledAt": "2024-01-15T09:15:03Z"
-        },
-        {
-            "id": "trade-3",
-            "symbol": "GOOGL", 
-            "side": "BUY",
-            "quantity": 8,
-            "price": 175.0,
-            "total": 1400.0,
-            "status": "FILLED",
-            "createdAt": "2024-01-15T08:45:00Z",
-            "filledAt": "2024-01-15T08:45:02Z"
+            "id": str(tx.id),
+            "symbol": tx.asset.symbol if tx.asset else None,
+            "side": str(getattr(tx.transaction_type, "value", tx.transaction_type)).upper(),
+            "quantity": float(tx.quantity),
+            "filledQuantity": float(tx.filled_quantity or 0),
+            "averageFillPrice": float(tx.average_fill_price) if tx.average_fill_price else None,
+            "reservedCash": float(tx.reserved_cash or 0),
+            "price": float(tx.price_per_unit),
+            "total": float(tx.total_amount),
+            "status": str(getattr(tx.status, "value", tx.status)).upper(),
+            "createdAt": tx.transaction_date.isoformat() if tx.transaction_date else None,
+            "brokerOrderId": tx.broker_order_id,
         }
+        for tx in result.scalars().all()
     ]
-    return APIResponse(success=True, data=mock_trades)
+    return APIResponse(success=True, data=trades)

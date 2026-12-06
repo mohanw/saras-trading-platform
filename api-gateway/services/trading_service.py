@@ -361,7 +361,7 @@ class TradingService:
         return [dict(row) for row in result]
 
     @staticmethod
-    async def get_transaction_by_id(transaction_id: uuid.UUID) -> Optional[Dict[str, Any]]:
+    async def get_transaction_by_id(transaction_id: uuid.UUID, user_id: Optional[uuid.UUID] = None) -> Optional[Dict[str, Any]]:
         """Get transaction by ID with related data"""
         query = """
         SELECT 
@@ -376,9 +376,10 @@ class TradingService:
         JOIN portfolios p ON t.portfolio_id = p.id
         JOIN users u ON t.user_id = u.id
         WHERE t.id = $1
+          AND ($2::uuid IS NULL OR t.user_id = $2)
         """
         
-        result = await DatabaseQuery.execute_query(query, [transaction_id], fetch_one=True)
+        result = await DatabaseQuery.execute_query(query, [transaction_id, user_id], fetch_one=True)
         return dict(result) if result else None
 
     @staticmethod

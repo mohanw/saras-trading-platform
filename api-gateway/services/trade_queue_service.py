@@ -1,379 +1,875 @@
 """
-Trade Queue Service - Time-based Order Aggregation
+Durable time-window trade queue.
 
-This service implements time-based batching where trades are:
-1. Queued when submitted (not executed immediately)
-2. Aggregated by symbol during batch windows
-3. Executed periodically (e.g., every 5 minutes)
-4. Distributed back to individual users
-
-This provides better aggregation efficiency and reduced market impact.
+Claims use PostgreSQL row locks with SKIP LOCKED. A worker lease that expires
+is moved to reconciliation_required, never automatically re-queued: a worker
+may have reached the broker before crashing and blind retry could duplicate a
+real order. Market prices are fetched from the selected user's broker session;
+no synthetic/default price is ever used.
 """
 from __future__ import annotations
 
-import asyncio
+import json
 import logging
+import os
 import uuid
-from collections import defaultdict
 from datetime import datetime, timezone, timedelta
 from decimal import Decimal
-from typing import Any, Dict, List, Optional, Set
 from enum import Enum
+from typing import Any, Dict, List, Optional
 
-from sqlalchemy import select, text, update
+from sqlalchemy import select, text
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import selectinload
 
 from models import (
+    Asset,
+    ExecutionMode,
     ExecutionOrderStatus,
     SmallcaseExecutionOrder,
-    SmallcaseExecutionRun,
+    TradingTransaction,
+    TransactionStatus,
     UserSmallcaseInvestment,
 )
+from services.broker_connection_service import BrokerConnectionService
 from services.order_aggregation_service import OrderAggregationService
+from services.trade_execution_service import TradingExecutionService
 
 logger = logging.getLogger(__name__)
+ZERO = Decimal("0")
 
 
 class QueuedOrderStatus(str, Enum):
     QUEUED = "queued"
     BATCHED = "batched"
     EXECUTING = "executing"
+    SUBMITTED = "submitted"
+    PARTIALLY_FILLED = "partially_filled"
+    PARTIALLY_FILLED_TERMINAL = "partially_filled_terminal"
     EXECUTED = "executed"
     FAILED = "failed"
+    SKIPPED = "skipped"
+    RECONCILIATION_REQUIRED = "reconciliation_required"
     CANCELLED = "cancelled"
 
 
 class TradeQueueService:
-    """Service for time-based trade aggregation and batched execution"""
+    """Reliable queue claiming, execution hand-off and stale-worker recovery."""
 
-    def __init__(self):
-        self.batch_interval_seconds = 300  # 5 minutes
-        self.max_batch_size = 100  # Maximum orders per batch
-        self.running_batches: Set[str] = set()
-        self.is_processing = False
+    batch_interval_seconds = 300
+    max_batch_size = 100
+    worker_lease_seconds = 180
+
+    @staticmethod
+    def _enum_value(value: Any) -> str:
+        return str(getattr(value, "value", value)).lower()
+
+    @staticmethod
+    def _get_next_batch_window() -> datetime:
+        now = datetime.now(timezone.utc)
+        next_interval = ((now.minute // 5) + 1) * 5
+        if next_interval >= 60:
+            return now.replace(minute=0, second=0, microsecond=0) + timedelta(hours=1)
+        return now.replace(minute=next_interval, second=0, microsecond=0)
 
     @staticmethod
     async def queue_order(
         db: AsyncSession,
         execution_order: SmallcaseExecutionOrder,
         priority: str = "normal",
-        execution_window: Optional[datetime] = None
+        execution_window: Optional[datetime] = None,
     ) -> str:
-        """
-        Queue an order for batched execution instead of immediate execution
+        """Persist an order with its exact owning account and execution mode."""
+        priority = str(priority).lower()
+        if priority not in {"high", "normal", "low"}:
+            raise ValueError("Queue priority must be high, normal or low")
 
-        Args:
-            db: Database session
-            execution_order: The order to queue
-            priority: Order priority (high, normal, low)
-            execution_window: When to execute (None = next batch)
-
-        Returns:
-            Queue ID for tracking
-        """
-        queue_id = str(uuid.uuid4())
-
-        # Calculate next batch execution time
+        run = getattr(execution_order, "execution_run", None)
+        if run is None:
+            raise ValueError("Execution order has no persisted execution run")
         if execution_window is None:
             execution_window = TradeQueueService._get_next_batch_window()
+        elif execution_window.tzinfo is None:
+            raise ValueError("Execution window must include a timezone")
 
-        # Insert into trade queue table
-        await db.execute(text("""
-            INSERT INTO trade_queue (
-                id, execution_order_id, user_id, symbol, side, quantity,
-                priority, status, queued_at, scheduled_execution_at,
-                broker_type, metadata
-            ) VALUES (
-                :id, :execution_order_id, :user_id, :symbol, :side, :quantity,
-                :priority, :status, :queued_at, :scheduled_execution_at,
-                :broker_type, :metadata
+        investment_result = await db.execute(
+            select(UserSmallcaseInvestment)
+            .options(selectinload(UserSmallcaseInvestment.broker_connection))
+            .where(
+                UserSmallcaseInvestment.id == run.investment_id,
+                UserSmallcaseInvestment.user_id == run.user_id,
             )
-        """), {
-            "id": queue_id,
-            "execution_order_id": str(execution_order.id),
-            "user_id": str(execution_order.execution_run.user_id),
-            "symbol": execution_order.symbol,
-            "side": execution_order.action,  # buy/sell
-            "quantity": str(execution_order.weight_change),  # Will be calculated properly
-            "priority": priority,
-            "status": QueuedOrderStatus.QUEUED.value,
-            "queued_at": datetime.now(timezone.utc),
-            "scheduled_execution_at": execution_window,
-            "broker_type": "zerodha",  # Default, should come from user's broker
-            "metadata": execution_order.details
-        })
+        )
+        investment = investment_result.scalar_one_or_none()
+        if investment is None:
+            raise ValueError("Execution investment ownership could not be verified")
 
-        logger.info(f"[TradeQueue] Queued order {queue_id} for execution at {execution_window}")
+        connection = investment.broker_connection
+        if connection is None or not investment.broker_connection_id:
+            raise ValueError("A user-owned broker connection is required to queue this order")
+        if str(connection.id) != str(investment.broker_connection_id):
+            raise ValueError("Investment broker connection identity mismatch")
+        if str(connection.user_id) != str(run.user_id) or connection.status != "active":
+            raise ValueError("Broker connection is not active and owned by the execution user")
 
-        # Update original execution order status
-        execution_order.status = ExecutionOrderStatus.PENDING
+        execution_mode = TradeQueueService._enum_value(run.execution_mode or ExecutionMode.PAPER)
+        if execution_mode not in {ExecutionMode.PAPER.value, ExecutionMode.LIVE.value}:
+            raise ValueError("Unsupported execution mode")
+        if execution_mode == ExecutionMode.LIVE.value and os.getenv("ENABLE_LIVE_TRADING", "false").lower() != "true":
+            raise ValueError("Platform live-trading approval gate is disabled")
+        if bool(connection.paper_trading) != (execution_mode == ExecutionMode.PAPER.value):
+            raise ValueError("Broker environment does not match execution mode")
+
+        if not execution_order.asset_id:
+            raise ValueError("An instrument asset identifier is required")
+        asset_result = await db.execute(
+            select(Asset).where(
+                Asset.id == execution_order.asset_id,
+                Asset.is_active.is_(True),
+            )
+        )
+        asset = asset_result.scalar_one_or_none()
+        if asset is None:
+            raise ValueError("Instrument is missing or inactive")
+        symbol = str(execution_order.symbol or asset.symbol).strip().upper()
+        if symbol != str(asset.symbol).strip().upper():
+            raise ValueError("Execution order symbol does not match the selected asset")
+
+        weight_change = Decimal(str(execution_order.weight_change or ZERO))
+        if weight_change == ZERO:
+            raise ValueError("Zero weight-change orders should not be queued")
+
+        now = datetime.now(timezone.utc)
+        queue_id = uuid.uuid4()
+        metadata = {
+            **(execution_order.details or {}),
+            "queue_semantics": "weight_change_percent",
+            "broker_connection_id": str(connection.id),
+            "execution_mode": execution_mode,
+        }
+        result = await db.execute(
+            text("""
+                INSERT INTO trade_queue (
+                    id, execution_order_id, user_id, execution_run_id,
+                    investment_id, broker_connection_id, asset_id, symbol,
+                    side, quantity, weight_change, priority, status, queued_at,
+                    scheduled_execution_at, broker_type, execution_mode,
+                    order_type, metadata
+                ) VALUES (
+                    :id, :execution_order_id, :user_id, :execution_run_id,
+                    :investment_id, :broker_connection_id, :asset_id, :symbol,
+                    :side, NULL, :weight_change, :priority, :status, :queued_at,
+                    :scheduled_execution_at, :broker_type, :execution_mode,
+                    :order_type, CAST(:metadata AS jsonb)
+                )
+                ON CONFLICT (execution_order_id) DO NOTHING
+                RETURNING id
+            """),
+            {
+                "id": queue_id,
+                "execution_order_id": uuid.UUID(str(execution_order.id)),
+                "user_id": uuid.UUID(str(run.user_id)),
+                "execution_run_id": uuid.UUID(str(run.id)),
+                "investment_id": uuid.UUID(str(investment.id)),
+                "broker_connection_id": uuid.UUID(str(connection.id)),
+                "asset_id": uuid.UUID(str(asset.id)),
+                "symbol": symbol,
+                "side": "buy" if weight_change > ZERO else "sell",
+                "weight_change": str(weight_change),
+                "priority": priority,
+                "status": QueuedOrderStatus.QUEUED.value,
+                "queued_at": now,
+                "scheduled_execution_at": execution_window,
+                "broker_type": connection.broker_type,
+                "execution_mode": execution_mode,
+                "order_type": str((execution_order.details or {}).get("order_type", "market")).lower(),
+                "metadata": json.dumps(metadata, default=str),
+            },
+        )
+
+        inserted_id = result.scalar_one_or_none()
+        existing_status = QueuedOrderStatus.QUEUED.value
+        if inserted_id is None:
+            existing_result = await db.execute(
+                text("SELECT id, status FROM trade_queue WHERE execution_order_id = CAST(:execution_order_id AS uuid)"),
+                {"execution_order_id": uuid.UUID(str(execution_order.id))},
+            )
+            existing_row = existing_result.first()
+            if existing_row is not None:
+                inserted_id = existing_row.id
+                existing_status = str(existing_row.status)
+        if inserted_id is None:
+            raise RuntimeError("Queue insert did not return an id and no existing queue row was found")
+        if existing_status not in {
+            QueuedOrderStatus.QUEUED.value,
+            QueuedOrderStatus.BATCHED.value,
+            QueuedOrderStatus.EXECUTING.value,
+            QueuedOrderStatus.SUBMITTED.value,
+            QueuedOrderStatus.PARTIALLY_FILLED.value,
+        }:
+            raise ValueError("This execution order already has a terminal or quarantined queue record and cannot be re-queued")
+
+        execution_order.status = (
+            ExecutionOrderStatus.PENDING
+            if existing_status in {QueuedOrderStatus.QUEUED.value, QueuedOrderStatus.BATCHED.value}
+            else ExecutionOrderStatus.SUBMITTED
+        )
         execution_order.details = {
             **(execution_order.details or {}),
-            "queue_id": queue_id,
-            "queued_at": datetime.now(timezone.utc).isoformat(),
-            "execution_mode": "queued_aggregation"
+            "queue_id": str(inserted_id),
+            "queued_at": now.isoformat(),
+            "execution_mode": execution_mode,
+            "broker_connection_id": str(connection.id),
         }
-
-        return queue_id
+        await db.flush()
+        return str(inserted_id)
 
     @staticmethod
-    def _get_next_batch_window() -> datetime:
-        """Calculate the next batch execution window"""
+    async def recover_stale_orders(
+        db: AsyncSession,
+        stale_after_seconds: int = worker_lease_seconds,
+    ) -> int:
+        """Quarantine expired worker leases; never retry a potentially submitted order."""
         now = datetime.now(timezone.utc)
+        stale_before = now - timedelta(seconds=stale_after_seconds)
+        result = await db.execute(
+            text("""
+                UPDATE trade_queue
+                SET status = :reconciliation_required,
+                    error_message = COALESCE(
+                        error_message,
+                        'Worker lease expired. Broker submission may have occurred; automatic retry disabled.'
+                    ),
+                    execution_completed_at = :now,
+                    lease_expires_at = NULL
+                WHERE status = :executing
+                  AND COALESCE(lease_expires_at, execution_started_at) < :stale_before
+            """),
+            {
+                "reconciliation_required": QueuedOrderStatus.RECONCILIATION_REQUIRED.value,
+                "executing": QueuedOrderStatus.EXECUTING.value,
+                "now": now,
+                "stale_before": stale_before,
+            },
+        )
+        return int(result.rowcount or 0)
 
-        # Round up to next 5-minute interval
-        # e.g., 10:32 → 10:35, 10:37 → 10:40
-        minutes = now.minute
-        next_interval = ((minutes // 5) + 1) * 5
-
-        if next_interval >= 60:
-            next_window = now.replace(minute=0, second=0, microsecond=0) + timedelta(hours=1)
-        else:
-            next_window = now.replace(minute=next_interval, second=0, microsecond=0)
-
-        return next_window
+    @staticmethod
+    async def _claim_ready_orders(
+        db: AsyncSession,
+        now: datetime,
+        limit: int,
+    ) -> tuple[str, List[Any]]:
+        """Atomically claim due rows from one worker without overlapping peers."""
+        batch_uuid = uuid.uuid4()
+        batch_id = str(batch_uuid)
+        lease_until = now + timedelta(seconds=TradeQueueService.worker_lease_seconds)
+        result = await db.execute(
+            text("""
+                WITH candidates AS (
+                    SELECT id
+                    FROM trade_queue
+                    WHERE status = :queued
+                      AND scheduled_execution_at <= :now
+                    ORDER BY
+                        CASE priority
+                            WHEN 'high' THEN 0
+                            WHEN 'normal' THEN 1
+                            ELSE 2
+                        END,
+                        queued_at ASC,
+                        id ASC
+                    LIMIT :limit
+                    FOR UPDATE SKIP LOCKED
+                )
+                UPDATE trade_queue AS q
+                SET status = :executing,
+                    batch_id = CAST(:batch_id AS uuid),
+                    execution_started_at = :now,
+                    lease_expires_at = :lease_until,
+                    last_attempt_at = :now,
+                    attempt_count = COALESCE(q.attempt_count, 0) + 1
+                FROM candidates
+                WHERE q.id = candidates.id
+                RETURNING q.*
+            """),
+            {
+                "queued": QueuedOrderStatus.QUEUED.value,
+                "executing": QueuedOrderStatus.EXECUTING.value,
+                "batch_id": batch_uuid,
+                "now": now,
+                "lease_until": lease_until,
+                "limit": limit,
+            },
+        )
+        claimed = list(result.mappings().all())
+        # Commit the lease before any broker network call. A crashed worker's
+        # claim is visible to stale-lease recovery and cannot be double-claimed.
+        await db.commit()
+        return batch_id, claimed
 
     @staticmethod
     async def process_queued_orders(db: AsyncSession) -> Dict[str, Any]:
-        """
-        Process all queued orders that are ready for execution
-
-        This method should be called periodically (e.g., every minute)
-        to check for orders ready to execute.
-        """
-        logger.info("[TradeQueue] Processing queued orders...")
-
-        # Get orders ready for execution
+        logger.info("[TradeQueue] Recovering stale claims and claiming due orders")
         now = datetime.now(timezone.utc)
+        reconciled_count = await TradeQueueService.reconcile_submitted_orders(db)
+        stale_count = await TradeQueueService.recover_stale_orders(db)
+        await db.commit()
 
-        ready_orders_result = await db.execute(text("""
-            SELECT
-                id, execution_order_id, user_id, symbol, side, quantity,
-                priority, broker_type, metadata, queued_at, scheduled_execution_at
-            FROM trade_queue
-            WHERE status = :status
-            AND scheduled_execution_at <= :now
-            ORDER BY priority DESC, queued_at ASC
-        """), {
-            "status": QueuedOrderStatus.QUEUED.value,
-            "now": now
-        })
+        batch_id, claimed = await TradeQueueService._claim_ready_orders(
+            db, now, TradeQueueService.max_batch_size
+        )
+        if not claimed:
+            return {
+                "processed_batches": 0,
+                "total_orders": 0,
+                "stale_orders_quarantined": stale_count,
+                "orders_reconciled": reconciled_count,
+                "execution_time": now.isoformat(),
+            }
 
-        ready_orders = ready_orders_result.fetchall()
-
-        if not ready_orders:
-            logger.info("[TradeQueue] No orders ready for execution")
-            return {"processed_batches": 0, "total_orders": 0}
-
-        logger.info(f"[TradeQueue] Found {len(ready_orders)} orders ready for execution")
-
-        # Group orders by execution window and broker
-        batches = defaultdict(list)
-        for order in ready_orders:
-            batch_key = f"{order.scheduled_execution_at}_{order.broker_type}"
-            batches[batch_key].append(order)
-
-        processed_batches = 0
-        total_processed_orders = 0
-
-        # Process each batch
-        for batch_key, batch_orders in batches.items():
-            try:
-                result = await TradeQueueService._execute_batch(db, batch_orders)
-                if result["success"]:
-                    processed_batches += 1
-                    total_processed_orders += len(batch_orders)
-                    logger.info(f"[TradeQueue] Successfully processed batch {batch_key} with {len(batch_orders)} orders")
-                else:
-                    logger.error(f"[TradeQueue] Failed to process batch {batch_key}: {result.get('error')}")
-            except Exception as exc:
-                logger.error(f"[TradeQueue] Error processing batch {batch_key}: {exc}")
-
-        return {
-            "processed_batches": processed_batches,
-            "total_orders": total_processed_orders,
-            "execution_time": now.isoformat()
-        }
+        try:
+            batch_result = await TradeQueueService._execute_batch(db, batch_id, claimed)
+            await db.commit()
+            return {
+                "processed_batches": 1,
+                "total_orders": len(claimed),
+                "stale_orders_quarantined": stale_count,
+                "orders_reconciled": reconciled_count,
+                "batch_result": batch_result,
+                "execution_time": now.isoformat(),
+            }
+        except Exception as exc:
+            logger.exception("[TradeQueue] Batch %s failed after claim", batch_id)
+            # Clear an aborted ORM transaction before writing the quarantine
+            # state. The claim itself was committed before broker I/O.
+            await db.rollback()
+            ids = [str(row["id"]) for row in claimed]
+            await db.execute(
+                text("""
+                    UPDATE trade_queue
+                    SET status = :status,
+                        error_message = :error,
+                        execution_completed_at = :now,
+                        lease_expires_at = NULL
+                    WHERE id = ANY(CAST(:ids AS uuid[]))
+                      AND status = :executing
+                      AND batch_id = CAST(:batch_id AS uuid)
+                """),
+                {
+                    "status": QueuedOrderStatus.RECONCILIATION_REQUIRED.value,
+                    "error": f"Batch failed; automatic retry disabled: {type(exc).__name__}: {exc}",
+                    "now": datetime.now(timezone.utc),
+                    "ids": [uuid.UUID(value) for value in ids],
+                    "executing": QueuedOrderStatus.EXECUTING.value,
+                    "batch_id": batch_id,
+                },
+            )
+            await db.commit()
+            return {
+                "processed_batches": 0,
+                "total_orders": len(claimed),
+                "stale_orders_quarantined": stale_count,
+                "error": "Batch moved to reconciliation_required; it was not retried.",
+            }
 
     @staticmethod
-    async def _execute_batch(db: AsyncSession, batch_orders: List[Any]) -> Dict[str, Any]:
-        """Execute a batch of orders using the aggregation service"""
-        try:
-            batch_id = str(uuid.uuid4())
-            logger.info(f"[TradeQueue] Executing batch {batch_id} with {len(batch_orders)} orders")
+    async def _execute_batch(
+        db: AsyncSession,
+        batch_id: str,
+        batch_orders: List[Any],
+    ) -> Dict[str, Any]:
+        order_ids = [uuid.UUID(str(row["execution_order_id"])) for row in batch_orders]
+        queue_by_order_id = {
+            str(row["execution_order_id"]): row for row in batch_orders
+        }
 
-            # Mark orders as executing
-            order_ids = [order.id for order in batch_orders]
-            await db.execute(text("""
-                UPDATE trade_queue
-                SET status = :status, batch_id = :batch_id, execution_started_at = :started_at
-                WHERE id = ANY(:order_ids)
-            """), {
-                "status": QueuedOrderStatus.EXECUTING.value,
-                "batch_id": batch_id,
-                "started_at": datetime.now(timezone.utc),
-                "order_ids": order_ids
-            })
+        result = await db.execute(
+            select(SmallcaseExecutionOrder)
+            .options(selectinload(SmallcaseExecutionOrder.execution_run))
+            .where(SmallcaseExecutionOrder.id.in_(order_ids))
+        )
+        execution_orders = list(result.scalars().all())
 
-            # Get corresponding execution orders
-            execution_orders = []
-            stock_lookup = {}
-            investments_by_user = {}
+        investment_ids = {
+            uuid.UUID(str(order.execution_run.investment_id))
+            for order in execution_orders
+            if order.execution_run is not None
+        }
+        investment_result = await db.execute(
+            select(UserSmallcaseInvestment)
+            .options(selectinload(UserSmallcaseInvestment.broker_connection))
+            .where(UserSmallcaseInvestment.id.in_(investment_ids))
+        )
+        investments = list(investment_result.scalars().all())
+        investments_by_id = {investment.id: investment for investment in investments}
 
-            for queued_order in batch_orders:
-                # Get the execution order
-                execution_order_result = await db.execute(
-                    select(SmallcaseExecutionOrder).where(
-                        SmallcaseExecutionOrder.id == uuid.UUID(queued_order.execution_order_id)
+        stock_lookup: Dict[Any, Dict[str, Any]] = {}
+        valid_orders: List[SmallcaseExecutionOrder] = []
+        failures: Dict[str, str] = {}
+
+        for order in execution_orders:
+            run = order.execution_run
+            queue_row = queue_by_order_id.get(str(order.id))
+            if run is None or queue_row is None:
+                failures[str(order.id)] = "Queue-to-execution-order link is invalid"
+                continue
+            if (
+                str(queue_row["user_id"]) != str(run.user_id)
+                or str(queue_row["execution_run_id"]) != str(run.id)
+                or str(queue_row["investment_id"]) != str(run.investment_id)
+            ):
+                failures[str(order.id)] = "Queue ownership or execution-run identity mismatch"
+                continue
+            investment = investments_by_id.get(run.investment_id)
+            if investment is None or str(investment.user_id) != str(run.user_id):
+                failures[str(order.id)] = "Investment owner could not be verified"
+                continue
+            connection = investment.broker_connection
+            if (
+                connection is None
+                or str(connection.id) != str(queue_row["broker_connection_id"])
+                or str(connection.user_id) != str(run.user_id)
+                or connection.status != "active"
+            ):
+                failures[str(order.id)] = "Queue broker account does not match the investment owner"
+                continue
+
+            expected_mode = TradeQueueService._enum_value(run.execution_mode)
+            if str(queue_row["execution_mode"]).lower() != expected_mode:
+                failures[str(order.id)] = "Queue execution mode does not match the persisted execution run"
+                continue
+            if str(queue_row["broker_type"]).lower() != str(connection.broker_type).lower():
+                failures[str(order.id)] = "Queue broker type does not match the selected broker connection"
+                continue
+            if str(queue_row["asset_id"]) != str(order.asset_id):
+                failures[str(order.id)] = "Queue instrument does not match the execution order"
+                continue
+            if str(queue_row["symbol"]).upper() != str(order.symbol or "").upper():
+                failures[str(order.id)] = "Queue symbol does not match the execution order"
+                continue
+            asset_result = await db.execute(
+                select(Asset).where(
+                    Asset.id == order.asset_id,
+                    Asset.is_active.is_(True),
+                )
+            )
+            asset = asset_result.scalar_one_or_none()
+            if asset is None or str(asset.symbol).upper() != str(queue_row["symbol"]).upper():
+                failures[str(order.id)] = "Instrument is missing, inactive or no longer matches the queue symbol"
+                continue
+            if expected_mode not in {ExecutionMode.PAPER.value, ExecutionMode.LIVE.value}:
+                failures[str(order.id)] = "Unsupported execution mode"
+                continue
+            if expected_mode == ExecutionMode.LIVE.value and os.getenv("ENABLE_LIVE_TRADING", "false").lower() != "true":
+                failures[str(order.id)] = "Platform live-trading approval gate is disabled"
+                continue
+            if bool(connection.paper_trading) != (expected_mode == ExecutionMode.PAPER.value):
+                failures[str(order.id)] = "Broker environment does not match queued execution mode"
+                continue
+
+            try:
+                broker, _ = await BrokerConnectionService.ensure_broker_session(connection)
+                quote = await broker.get_market_data(str(order.symbol or queue_row["symbol"]))
+                quote = quote or {}
+                value = (
+                    quote.get("last_price")
+                    or quote.get("ask_price")
+                    or quote.get("bid_price")
+                    or quote.get("price")
+                )
+                if value is None or Decimal(str(value)) <= ZERO:
+                    raise ValueError("Broker quote is unavailable or invalid")
+                asset_id = uuid.UUID(str(order.asset_id))
+                stock_lookup[(uuid.UUID(str(connection.id)), asset_id)] = {
+                    "symbol": str(order.symbol or queue_row["symbol"]).upper(),
+                    "current_price": Decimal(str(value)),
+                    "asset_id": str(asset_id),
+                }
+                valid_orders.append(order)
+            except Exception as exc:
+                failures[str(order.id)] = f"Quote preparation failed: {exc}"
+
+        for order_id, reason in failures.items():
+            await db.execute(
+                text("""
+                    UPDATE trade_queue
+                    SET status = :failed, error_message = :error,
+                        execution_completed_at = :now, lease_expires_at = NULL
+                    WHERE execution_order_id = CAST(:execution_order_id AS uuid)
+                      AND status = :executing
+                      AND batch_id = CAST(:batch_id AS uuid)
+                """),
+                {
+                    "failed": QueuedOrderStatus.FAILED.value,
+                    "error": reason,
+                    "now": datetime.now(timezone.utc),
+                    "execution_order_id": order_id,
+                    "executing": QueuedOrderStatus.EXECUTING.value,
+                    "batch_id": batch_id,
+                },
+            )
+            matching = next((item for item in execution_orders if str(item.id) == order_id), None)
+            if matching is not None:
+                matching.status = ExecutionOrderStatus.FAILED
+                matching.details = {**(matching.details or {}), "execution_error": reason}
+
+        if not valid_orders:
+            await db.flush()
+            return {"success": False, "failed_orders": len(failures), "error": "No queue rows had a valid account and broker quote"}
+
+        aggregation_result = await OrderAggregationService.aggregate_and_execute_orders(
+            db,
+            valid_orders,
+            stock_lookup,
+            investments_by_id,
+        )
+
+        outcome_by_order_id: Dict[str, Dict[str, Any]] = {}
+        for detail in aggregation_result.get("aggregation_summary", []):
+            broker_id = detail.get("broker_order_id")
+            state = detail.get("broker_order_status")
+            for order in valid_orders:
+                if order.broker_order_id and str(order.broker_order_id) == str(broker_id):
+                    outcome_by_order_id[str(order.id)] = {
+                        "broker_order_id": broker_id,
+                        "broker_order_status": state,
+                    }
+
+        for order in valid_orders:
+            state = TradeQueueService._enum_value(order.status)
+            details = order.details or {}
+            broker_state = TradeQueueService._enum_value(details.get("broker_order_status", state))
+            if state == ExecutionOrderStatus.COMPLETED.value:
+                queue_status = QueuedOrderStatus.EXECUTED.value
+            elif state == ExecutionOrderStatus.SIMULATED.value:
+                queue_status = QueuedOrderStatus.SKIPPED.value
+            elif (
+                state == ExecutionOrderStatus.SUBMITTED.value
+                and not order.broker_order_id
+                and details.get("execution_error")
+            ):
+                queue_status = QueuedOrderStatus.RECONCILIATION_REQUIRED.value
+            elif (
+                state == ExecutionOrderStatus.SUBMITTED.value
+                and Decimal(str(details.get("filled_quantity") or ZERO)) > ZERO
+                and broker_state in {"cancelled", "canceled", "rejected", "expired", "filled"}
+            ):
+                queue_status = QueuedOrderStatus.PARTIALLY_FILLED_TERMINAL.value
+            elif (
+                state == ExecutionOrderStatus.SUBMITTED.value
+                and (
+                    broker_state == "partially_filled"
+                    or Decimal(str(details.get("filled_quantity") or ZERO)) > ZERO
+                )
+            ):
+                queue_status = QueuedOrderStatus.PARTIALLY_FILLED.value
+            elif state == ExecutionOrderStatus.SUBMITTED.value:
+                queue_status = QueuedOrderStatus.SUBMITTED.value
+            else:
+                queue_status = QueuedOrderStatus.FAILED.value
+
+            await db.execute(
+                text("""
+                    UPDATE trade_queue
+                    SET status = :status,
+                        broker_order_id = :broker_order_id,
+                        execution_payload = CAST(:execution_result AS jsonb),
+                        error_message = :error,
+                        execution_completed_at = CASE WHEN :terminal THEN :now ELSE NULL END,
+                        lease_expires_at = NULL
+                    WHERE execution_order_id = CAST(:execution_order_id AS uuid)
+                      AND status = :executing
+                      AND batch_id = CAST(:batch_id AS uuid)
+                """),
+                {
+                    "status": queue_status,
+                    "broker_order_id": order.broker_order_id,
+                    "execution_result": json.dumps({
+                        "execution_order_id": str(order.id),
+                        "broker_order_id": order.broker_order_id,
+                        "execution_order_status": state,
+                        "broker_order_status": broker_state,
+                        "transaction_id": details.get("transaction_id"),
+                        "details": details,
+                    }, default=str),
+                    "error": details.get("execution_error"),
+                    "now": datetime.now(timezone.utc),
+                    "terminal": queue_status in {QueuedOrderStatus.EXECUTED.value, QueuedOrderStatus.FAILED.value, QueuedOrderStatus.SKIPPED.value, QueuedOrderStatus.PARTIALLY_FILLED_TERMINAL.value},
+                    "execution_order_id": uuid.UUID(str(order.id)),
+                    "executing": QueuedOrderStatus.EXECUTING.value,
+                    "batch_id": batch_id,
+                },
+            )
+
+        await db.flush()
+        return {
+            "success": True,
+            "batch_id": batch_id,
+            "aggregation_result": aggregation_result,
+            "failed_quote_or_account_checks": failures,
+        }
+
+
+    @staticmethod
+    async def reconcile_submitted_orders(
+        db: AsyncSession,
+        limit: int = 100,
+    ) -> int:
+        """Poll broker states for accepted queue orders and apply cumulative fills."""
+        result = await db.execute(
+            text("""
+                SELECT
+                    q.id AS queue_id,
+                    q.execution_order_id,
+                    q.user_id,
+                    q.broker_connection_id,
+                    q.broker_order_id,
+                    q.status AS queue_status,
+                    q.execution_payload AS execution_result,
+                    o.details AS order_details
+                FROM trade_queue q
+                JOIN smallcase_execution_orders o
+                  ON o.id = q.execution_order_id
+                WHERE q.status IN (:submitted, :partially_filled)
+                  AND q.broker_order_id IS NOT NULL
+                  AND q.broker_connection_id IS NOT NULL
+                ORDER BY q.last_attempt_at ASC NULLS FIRST, q.queued_at ASC
+                LIMIT :limit
+            """),
+            {
+                "submitted": QueuedOrderStatus.SUBMITTED.value,
+                "partially_filled": QueuedOrderStatus.PARTIALLY_FILLED.value,
+                "limit": limit,
+            },
+        )
+        rows = list(result.mappings().all())
+        reconciled = 0
+
+        for row in rows:
+            execution_result = row.get("execution_result") or {}
+            order_details = row.get("order_details") or {}
+            transaction_id = (
+                execution_result.get("transaction_id")
+                or (execution_result.get("details") or {}).get("transaction_id")
+                or order_details.get("transaction_id")
+            )
+            try:
+                if not transaction_id:
+                    raise ValueError("Queue row has no linked ledger transaction")
+                transaction_result = await db.execute(
+                    select(TradingTransaction).where(
+                        TradingTransaction.id == uuid.UUID(str(transaction_id)),
+                        TradingTransaction.user_id == uuid.UUID(str(row["user_id"])),
+                        TradingTransaction.broker_connection_id == uuid.UUID(str(row["broker_connection_id"])),
+                        TradingTransaction.broker_order_id == str(row["broker_order_id"]),
                     )
                 )
-                execution_order = execution_order_result.scalar_one_or_none()
+                transaction = transaction_result.scalar_one_or_none()
+                if transaction is None:
+                    raise ValueError("Matching user-owned broker transaction was not found")
 
-                if execution_order:
-                    execution_orders.append(execution_order)
+                connection_result = await db.execute(
+                    text("""
+                        SELECT id, user_id, broker_type, alias, api_key, api_secret,
+                               credentials, paper_trading, status, connection_metadata
+                        FROM user_broker_connections
+                        WHERE id = CAST(:connection_id AS uuid)
+                          AND user_id = CAST(:user_id AS uuid)
+                          AND status = 'active'
+                    """),
+                    {
+                        "connection_id": str(row["broker_connection_id"]),
+                        "user_id": str(row["user_id"]),
+                    },
+                )
+                connection_row = connection_result.mappings().first()
+                if connection_row is None:
+                    raise ValueError("User-owned active broker connection is unavailable")
 
-                    # Build stock lookup (simplified for this example)
-                    if execution_order.asset_id:
-                        stock_lookup[execution_order.asset_id] = {
-                            "stock_id": str(execution_order.asset_id),
-                            "symbol": execution_order.symbol,
-                            "current_price": 100.0,  # Should fetch real price
-                            "company_name": execution_order.symbol
-                        }
+                from models import UserBrokerConnection
+                connection = UserBrokerConnection(**dict(connection_row))
+                broker, _ = await BrokerConnectionService.ensure_broker_session(connection)
+                broker_order = await broker.get_order_status(str(row["broker_order_id"]))
+                transaction = await TradingExecutionService.reconcile_order(
+                    session=db,
+                    transaction_id=transaction.id,
+                    broker_order=broker_order,
+                )
 
-                    # Get user investment (simplified)
-                    investment_result = await db.execute(
-                        select(UserSmallcaseInvestment).where(
-                            UserSmallcaseInvestment.id == execution_order.execution_run.investment_id
+                filled_quantity = Decimal(str(transaction.filled_quantity or ZERO))
+                tx_status = TradeQueueService._enum_value(transaction.status)
+                if tx_status == TransactionStatus.EXECUTED.value:
+                    queue_status = QueuedOrderStatus.EXECUTED
+                    execution_order_status = ExecutionOrderStatus.COMPLETED
+                elif tx_status in {
+                    TransactionStatus.FAILED.value,
+                    TransactionStatus.CANCELLED.value,
+                } and filled_quantity <= ZERO:
+                    queue_status = QueuedOrderStatus.FAILED
+                    execution_order_status = ExecutionOrderStatus.FAILED
+                elif (
+                    filled_quantity > ZERO
+                    and TradeQueueService._enum_value(broker_order.status)
+                    in {"cancelled", "canceled", "rejected", "expired"}
+                ):
+                    queue_status = QueuedOrderStatus.PARTIALLY_FILLED_TERMINAL
+                    execution_order_status = ExecutionOrderStatus.SUBMITTED
+                elif filled_quantity > ZERO or tx_status == TransactionStatus.PARTIAL.value:
+                    queue_status = QueuedOrderStatus.PARTIALLY_FILLED
+                    execution_order_status = ExecutionOrderStatus.SUBMITTED
+                else:
+                    queue_status = QueuedOrderStatus.SUBMITTED
+                    execution_order_status = ExecutionOrderStatus.SUBMITTED
+
+                update_result = await db.execute(
+                    text("""
+                        UPDATE trade_queue
+                        SET status = :status,
+                            last_attempt_at = :now,
+                            lease_expires_at = NULL,
+                            execution_completed_at = CASE
+                                WHEN :terminal THEN :now
+                                ELSE NULL
+                            END,
+                            execution_result = CAST(:execution_result AS jsonb),
+                            error_message = NULL
+                        WHERE id = CAST(:queue_id AS uuid)
+                          AND status IN (:submitted, :partially_filled)
+                    """),
+                    {
+                        "status": queue_status.value,
+                        "now": datetime.now(timezone.utc),
+                        "terminal": queue_status in {QueuedOrderStatus.EXECUTED, QueuedOrderStatus.FAILED},
+                        "execution_result": json.dumps({
+                            "transaction_id": str(transaction.id),
+                            "broker_order_id": str(transaction.broker_order_id),
+                            "transaction_status": tx_status,
+                            "filled_quantity": str(filled_quantity),
+                            "average_fill_price": (
+                                str(transaction.average_fill_price)
+                                if transaction.average_fill_price is not None else None
+                            ),
+                        }),
+                        "queue_id": str(row["queue_id"]),
+                        "submitted": QueuedOrderStatus.SUBMITTED.value,
+                        "partially_filled": QueuedOrderStatus.PARTIALLY_FILLED.value,
+                    },
+                )
+                if int(update_result.rowcount or 0) > 0:
+                    order_result = await db.execute(
+                        select(SmallcaseExecutionOrder).where(
+                            SmallcaseExecutionOrder.id == uuid.UUID(str(row["execution_order_id"]))
                         )
                     )
-                    investment = investment_result.scalar_one_or_none()
-                    if investment:
-                        investments_by_user[execution_order.execution_run.user_id] = investment
+                    execution_order = order_result.scalar_one_or_none()
+                    if execution_order is not None:
+                        execution_order.status = execution_order_status
+                        execution_order.details = {
+                            **(execution_order.details or {}),
+                            "broker_order_status": TradeQueueService._enum_value(broker_order.status),
+                            "filled_quantity": str(filled_quantity),
+                            "transaction_id": str(transaction.id),
+                        }
+                    reconciled += 1
 
-            # Execute using aggregation service
-            if execution_orders:
-                aggregation_result = await OrderAggregationService.aggregate_and_execute_orders(
-                    db, execution_orders, stock_lookup, investments_by_user
+            except Exception as exc:
+                # A transient poll failure must not cause another broker
+                # submission. Keep the existing submitted/partial state and
+                # record the diagnostic for the next scheduled reconciliation.
+                logger.exception(
+                    "[TradeQueue] Broker reconciliation failed for queue row %s",
+                    row.get("queue_id"),
+                )
+                await db.execute(
+                    text("""
+                        UPDATE trade_queue
+                        SET last_attempt_at = :now,
+                            error_message = :error
+                        WHERE id = CAST(:queue_id AS uuid)
+                          AND status IN (:submitted, :partially_filled)
+                    """),
+                    {
+                        "now": datetime.now(timezone.utc),
+                        "error": f"Reconciliation poll failed: {type(exc).__name__}: {exc}",
+                        "queue_id": str(row["queue_id"]),
+                        "submitted": QueuedOrderStatus.SUBMITTED.value,
+                        "partially_filled": QueuedOrderStatus.PARTIALLY_FILLED.value,
+                    },
                 )
 
-                # Mark orders as executed
-                await db.execute(text("""
-                    UPDATE trade_queue
-                    SET status = :status, execution_completed_at = :completed_at,
-                        execution_result = :result
-                    WHERE id = ANY(:order_ids)
-                """), {
-                    "status": QueuedOrderStatus.EXECUTED.value,
-                    "completed_at": datetime.now(timezone.utc),
-                    "result": str(aggregation_result),
-                    "order_ids": order_ids
-                })
-
-                return {"success": True, "batch_id": batch_id, "aggregation_result": aggregation_result}
-            else:
-                # Mark as failed
-                await db.execute(text("""
-                    UPDATE trade_queue
-                    SET status = :status, execution_completed_at = :completed_at,
-                        error_message = :error
-                    WHERE id = ANY(:order_ids)
-                """), {
-                    "status": QueuedOrderStatus.FAILED.value,
-                    "completed_at": datetime.now(timezone.utc),
-                    "error": "No valid execution orders found",
-                    "order_ids": order_ids
-                })
-
-                return {"success": False, "error": "No valid execution orders found"}
-
-        except Exception as exc:
-            logger.error(f"[TradeQueue] Batch execution failed: {exc}")
-
-            # Mark orders as failed
-            await db.execute(text("""
-                UPDATE trade_queue
-                SET status = :status, execution_completed_at = :completed_at,
-                    error_message = :error
-                WHERE id = ANY(:order_ids)
-            """), {
-                "status": QueuedOrderStatus.FAILED.value,
-                "completed_at": datetime.now(timezone.utc),
-                "error": str(exc),
-                "order_ids": [order.id for order in batch_orders]
-            })
-
-            return {"success": False, "error": str(exc)}
+        await db.commit()
+        return reconciled
 
     @staticmethod
     async def get_queue_status(db: AsyncSession) -> Dict[str, Any]:
-        """Get current queue status and statistics"""
-
-        # Get queue statistics
         stats_result = await db.execute(text("""
-            SELECT
-                status,
-                COUNT(*) as count,
-                MIN(queued_at) as oldest_order,
-                MAX(queued_at) as newest_order
+            SELECT status, COUNT(*) AS count,
+                   MIN(queued_at) AS oldest_order,
+                   MAX(queued_at) AS newest_order
             FROM trade_queue
-            WHERE status IN ('queued', 'batched', 'executing')
+            WHERE status IN (
+                'queued', 'batched', 'executing', 'submitted',
+                'partially_filled', 'partially_filled_terminal', 'reconciliation_required'
+            )
             GROUP BY status
         """))
-
-        stats = {}
-        for row in stats_result.fetchall():
-            stats[row.status] = {
+        stats = {
+            row.status: {
                 "count": row.count,
                 "oldest_order": row.oldest_order.isoformat() if row.oldest_order else None,
-                "newest_order": row.newest_order.isoformat() if row.newest_order else None
+                "newest_order": row.newest_order.isoformat() if row.newest_order else None,
             }
+            for row in stats_result.fetchall()
+        }
 
-        # Get next batch windows
-        next_windows_result = await db.execute(text("""
-            SELECT
-                scheduled_execution_at,
-                COUNT(*) as pending_orders
+        windows_result = await db.execute(text("""
+            SELECT scheduled_execution_at, COUNT(*) AS pending_orders
             FROM trade_queue
             WHERE status = 'queued'
             GROUP BY scheduled_execution_at
             ORDER BY scheduled_execution_at ASC
             LIMIT 5
         """))
-
-        next_windows = []
-        for row in next_windows_result.fetchall():
-            next_windows.append({
+        windows = [
+            {
                 "execution_time": row.scheduled_execution_at.isoformat(),
-                "pending_orders": row.pending_orders
-            })
-
+                "pending_orders": row.pending_orders,
+            }
+            for row in windows_result.fetchall()
+        ]
+        now = datetime.now(timezone.utc)
         return {
             "queue_statistics": stats,
-            "next_batch_windows": next_windows,
-            "current_time": datetime.now(timezone.utc).isoformat(),
-            "next_batch_in_seconds": (TradeQueueService._get_next_batch_window() - datetime.now(timezone.utc)).total_seconds()
+            "next_batch_windows": windows,
+            "current_time": now.isoformat(),
+            "next_batch_in_seconds": (
+                TradeQueueService._get_next_batch_window() - now
+            ).total_seconds(),
         }
 
     @staticmethod
-    async def cancel_queued_order(db: AsyncSession, queue_id: str, reason: str = "user_cancellation") -> bool:
-        """Cancel a queued order before execution"""
-
-        result = await db.execute(text("""
-            UPDATE trade_queue
-            SET status = :status, cancellation_reason = :reason, cancelled_at = :cancelled_at
-            WHERE id = :queue_id AND status = :queued_status
-        """), {
-            "status": QueuedOrderStatus.CANCELLED.value,
-            "reason": reason,
-            "cancelled_at": datetime.now(timezone.utc),
-            "queue_id": queue_id,
-            "queued_status": QueuedOrderStatus.QUEUED.value
-        })
-
-        if result.rowcount > 0:
-            logger.info(f"[TradeQueue] Cancelled queued order {queue_id}: {reason}")
-            return True
-        else:
-            logger.warning(f"[TradeQueue] Could not cancel order {queue_id} - may already be executing")
-            return False
+    async def cancel_queued_order(
+        db: AsyncSession,
+        queue_id: str,
+        reason: str = "user_cancellation",
+    ) -> bool:
+        result = await db.execute(
+            text("""
+                UPDATE trade_queue
+                SET status = :cancelled,
+                    cancellation_reason = :reason,
+                    cancelled_at = :cancelled_at
+                WHERE id = CAST(:queue_id AS uuid)
+                  AND status = :queued
+            """),
+            {
+                "cancelled": QueuedOrderStatus.CANCELLED.value,
+                "reason": reason,
+                "cancelled_at": datetime.now(timezone.utc),
+                "queue_id": queue_id,
+                "queued": QueuedOrderStatus.QUEUED.value,
+            },
+        )
+        await db.commit()
+        return int(result.rowcount or 0) > 0

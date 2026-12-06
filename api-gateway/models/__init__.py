@@ -51,6 +51,7 @@ class TransactionType(str, Enum):
 class TransactionStatus(str, Enum):
     PENDING = "pending"
     EXECUTED = "executed"
+    PARTIAL = "partial"
     CANCELLED = "cancelled"
     FAILED = "failed"
 
@@ -246,6 +247,9 @@ class TradingTransaction(Base):
     execution_run_id: Mapped[Optional[uuid.UUID]] = mapped_column(UUID(as_uuid=True), ForeignKey("smallcase_execution_runs.id", ondelete="SET NULL"), index=True)
     transaction_type: Mapped[TransactionType] = mapped_column(String(10), nullable=False)
     quantity: Mapped[Decimal] = mapped_column(Numeric(18, 8), nullable=False)
+    filled_quantity: Mapped[Decimal] = mapped_column(Numeric(18, 8), nullable=False, default=Decimal("0"))
+    reserved_cash: Mapped[Decimal] = mapped_column(Numeric(15, 2), nullable=False, default=Decimal("0"))
+    average_fill_price: Mapped[Optional[Decimal]] = mapped_column(Numeric(15, 8))
     price_per_unit: Mapped[Decimal] = mapped_column(Numeric(15, 8), nullable=False)
     total_amount: Mapped[Decimal] = mapped_column(Numeric(15, 2), nullable=False)
     fees: Mapped[Decimal] = mapped_column(Numeric(10, 2), default=Decimal('0.00'))
@@ -270,7 +274,7 @@ class TradingTransaction(Base):
     # Constraints
     __table_args__ = (
         CheckConstraint("transaction_type IN ('buy', 'sell', 'close_position', 'partial_close')", name='check_transaction_type'),
-        CheckConstraint("status IN ('pending', 'executed', 'cancelled', 'failed')", name='check_status'),
+        CheckConstraint("status IN ('pending', 'partial', 'executed', 'cancelled', 'failed')", name='check_status'),
         CheckConstraint("order_type IN ('market', 'limit', 'stop', 'stop_limit')", name='check_order_type'),
     )
 

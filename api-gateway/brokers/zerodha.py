@@ -12,6 +12,7 @@ from .base import (
     AuthenticationError, OrderError, MarketDataError, convert_to_decimal, safe_float, safe_int
 )
 import logging
+import uuid
 
 logger = logging.getLogger(__name__)
 
@@ -29,6 +30,7 @@ class ZerodhaBroker(BaseBroker):
             "Authorization": f"token {api_key}:{access_token}"
         }
         self.instrument_cache = {}
+        self._paper_orders = {}
         self.exchange_map = {
             "NSE": "NSE",
             "BSE": "BSE",
@@ -220,17 +222,21 @@ class ZerodhaBroker(BaseBroker):
                 order_data["trigger_price"] = str(float(price))
 
             if self.paper_trading:
-                # Mock response for paper trading
-                order_id = f"zerodha_mock_{int(datetime.utcnow().timestamp())}"
-                return Order(
+                # Zerodha has no native paper endpoint. Keep a local pending
+                # simulation order; never claim an exchange fill without a
+                # simulation engine producing an explicit fill event.
+                order_id = f"zerodha_paper_{uuid.uuid4().hex}"
+                paper_order = Order(
                     order_id=order_id,
                     symbol=symbol.upper(),
                     side=side,
                     quantity=quantity,
                     order_type=order_type,
-                    status=OrderStatus.FILLED,
-                    price=price
+                    status=OrderStatus.PENDING,
+                    price=price,
                 )
+                self._paper_orders[order_id] = paper_order
+                return paper_order
 
             response = await self.http_client.post(
                 f"{self.base_url}/orders/regular",
@@ -630,15 +636,10 @@ class ZerodhaBroker(BaseBroker):
         
         try:
             if self.paper_trading:
-                # Return mock filled order for paper trading
-                return Order(
-                    order_id=order_id,
-                    symbol="MOCK",
-                    side=OrderSide.BUY,
-                    quantity=Decimal('1'),
-                    order_type=OrderType.MARKET,
-                    status=OrderStatus.FILLED
-                )
+                paper_order = self._paper_orders.get(order_id)
+                if paper_order is None:
+                    raise OrderError("Paper order not found in this simulator session", "zerodha")
+                return paper_order
             
             # Get order history for the day
             response = await self.http_client.get(
@@ -677,6 +678,13 @@ class ZerodhaBroker(BaseBroker):
                         )
                         
                         order.filled_quantity = convert_to_decimal(order_data.get("filled_quantity", 0))
+                        if order_data.get("average_price") not in (None, ""):
+                            order.average_fill_price = convert_to_decimal(order_data["average_price"])
+                        # Zerodha order snapshots expose filled quantity and
+                        # average price. Broker charges require the trade/charges
+                        # endpoint and are deliberately not estimated here.
+                        if order.filled_quantity > 0 and order.filled_quantity < order.quantity:
+                            order.status = OrderStatus.PARTIALLY_FILLED
                         return order
                 
                 raise OrderError("Order not found", "zerodha")
