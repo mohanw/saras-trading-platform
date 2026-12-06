@@ -261,7 +261,11 @@ class TradeQueueService:
             }:
                 raise ValueError("A quarantined or terminal queue record prevents resubmission")
             inserted_id = existing_row.id
-        execution_order.status = ExecutionOrderStatus.PENDING
+        execution_order.status = (
+            ExecutionOrderStatus.PENDING
+            if existing_status in {QueuedOrderStatus.QUEUED.value, QueuedOrderStatus.BATCHED.value}
+            else ExecutionOrderStatus.SUBMITTED
+        )
         execution_order.details = {
             **(execution_order.details or {}),
             "queue_id": str(inserted_id),
