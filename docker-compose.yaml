@@ -29,7 +29,7 @@ services:
       - ZERODHA_LIVE_SECRET_KEY=${ZERODHA_LIVE_SECRET_KEY}
       - ZERODHA_LIVE_BASE_URL=${ZERODHA_LIVE_BASE_URL:-https://api.kite.trade}
       - DEFAULT_TRADING_MODE=${DEFAULT_TRADING_MODE:-paper}
-      - ALLOW_LIVE_TRADING=${ALLOW_LIVE_TRADING:-false}
+      - ENABLE_LIVE_TRADING=${ENABLE_LIVE_TRADING:-false}
       - CORS_ORIGINS=http://localhost:3000,http://web-ui:3000
     depends_on:
       postgres:
