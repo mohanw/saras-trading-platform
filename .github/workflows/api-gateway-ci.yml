@@ -20,20 +20,6 @@ permissions:
 jobs:
   api-gateway:
     runs-on: ubuntu-latest
-    services:
-      postgres:
-        image: postgres:16
-        env:
-          POSTGRES_USER: ci
-          POSTGRES_PASSWORD: ci
-          POSTGRES_DB: ci
-        ports:
-          - 5432:5432
-        options: >-
-          --health-cmd "pg_isready -U ci -d ci"
-          --health-interval 10s
-          --health-timeout 5s
-          --health-retries 5
     defaults:
       run:
         working-directory: api-gateway
@@ -54,8 +40,6 @@ jobs:
         run: python -m compileall -q .
       - name: Run execution safety tests
         env:
-          DATABASE_URL: postgresql+asyncpg://ci:ci@127.0.0.1:5432/ci
-          TEST_DATABASE_URL: postgresql+asyncpg://ci:ci@127.0.0.1:5432/ci
           PYTHONPATH: .
         run: |
-          pytest -q tests/test_execution_reconciliation.py tests/test_phase3_execution_queue.py
+          pytest -q unit_tests/test_execution_reconciliation.py unit_tests/test_phase3_execution_queue.py
