@@ -378,8 +378,8 @@ async def get_transaction_detail(
 
 @router.get("/stats", response_model=APIResponse)
 async def get_trading_stats(
-    portfolio_id: Optional[uuid.UUID] = Query(None),
     current_user: Annotated[Dict[str, Any], Depends(get_enhanced_current_user)],
+    portfolio_id: Optional[uuid.UUID] = Query(None),
 ):
     """Get trading statistics"""
     try:
@@ -395,8 +395,8 @@ async def get_trading_stats(
 
 @router.get("/recent-activity", response_model=APIResponse)
 async def get_recent_activity(
-    limit: int = Query(10, ge=1, le=50),
     current_user: Annotated[Dict[str, Any], Depends(get_enhanced_current_user)],
+    limit: int = Query(10, ge=1, le=50),
 ):
     """Get recent trading activity"""
     try:
