@@ -793,7 +793,11 @@ class TradeQueueService:
                     {
                         "status": queue_status.value,
                         "now": datetime.now(timezone.utc),
-                        "terminal": queue_status in {QueuedOrderStatus.EXECUTED, QueuedOrderStatus.FAILED},
+                        "terminal": queue_status in {
+                            QueuedOrderStatus.EXECUTED,
+                            QueuedOrderStatus.FAILED,
+                            QueuedOrderStatus.PARTIALLY_FILLED_TERMINAL,
+                        },
                         "execution_result": json.dumps({
                             "transaction_id": str(transaction.id),
                             "broker_order_id": str(transaction.broker_order_id),
