@@ -208,8 +208,8 @@ async def process_queued_orders(
 @router.delete("/queue/order/{queue_id}", response_model=APIResponse)
 async def cancel_queued_order(
     queue_id: str,
-    cancellation_reason: str = "user_request",
     current_user: Annotated[Dict[str, Any], Depends(get_enhanced_current_user)],
+    cancellation_reason: str = "user_request",
     db: AsyncSession = Depends(get_db)
 ):
     """Cancel a queued order before it executes"""
