@@ -20,6 +20,20 @@ permissions:
 jobs:
   api-gateway:
     runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: ci
+          POSTGRES_PASSWORD: ci
+          POSTGRES_DB: ci
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U ci -d ci"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
     defaults:
       run:
         working-directory: api-gateway
@@ -38,6 +52,12 @@ jobs:
           pip install -r requirements.txt
       - name: Compile API gateway
         run: python -m compileall -q .
+      - name: Smoke-test execution migrations on disposable PostgreSQL
+        env:
+          DATABASE_URL: postgresql+asyncpg://ci:ci@127.0.0.1:5432/ci
+          PYTHONPATH: .
+        run: |
+          python scripts/validate_execution_migrations.py
       - name: Run execution safety tests
         env:
           PYTHONPATH: .
