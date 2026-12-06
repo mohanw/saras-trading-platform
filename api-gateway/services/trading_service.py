@@ -17,7 +17,6 @@ from models import (
 )
 from config.database import get_db_session, DatabaseQuery, CacheManager
 from services.portfolio_performance_service import PortfolioPerformanceService
-from services.trade_execution_service import TradingExecutionService
 
 logger = logging.getLogger(__name__)
 
@@ -93,19 +92,13 @@ class TradingService:
                 source_id=source_id
             )
 
-            # Normalise finalisation through the shared execution service so
-            # that future broker fills can reuse the same flow.
-            metadata = transaction_data.get('execution_metadata') or {"source": "manual_trading_service"}
-            await TradingExecutionService.finalize_fill(
-                session=session,
-                transaction=transaction,
-                filled_quantity=transaction.quantity,
-                fill_price=transaction.price_per_unit,
-                fees=transaction.fees or Decimal("0"),
-                fill_status=transaction.status,
-                fill_metadata=metadata,
-                refresh_snapshot=False,
-            )
+            # This legacy path executes locally in _execute_transaction, which
+            # has already updated cash and holdings. Record the confirmed fill
+            # metadata here; do not pass it through broker reconciliation or
+            # the ledger would be applied twice.
+            transaction.filled_quantity = quantity
+            transaction.average_fill_price = price_per_unit
+            transaction.reserved_cash = Decimal("0")
 
             await session.commit()
             await session.refresh(transaction)
@@ -361,7 +354,7 @@ class TradingService:
         return [dict(row) for row in result]
 
     @staticmethod
-    async def get_transaction_by_id(transaction_id: uuid.UUID) -> Optional[Dict[str, Any]]:
+    async def get_transaction_by_id(transaction_id: uuid.UUID, user_id: Optional[uuid.UUID] = None) -> Optional[Dict[str, Any]]:
         """Get transaction by ID with related data"""
         query = """
         SELECT 
@@ -376,9 +369,10 @@ class TradingService:
         JOIN portfolios p ON t.portfolio_id = p.id
         JOIN users u ON t.user_id = u.id
         WHERE t.id = $1
+          AND ($2::uuid IS NULL OR t.user_id = $2)
         """
         
-        result = await DatabaseQuery.execute_query(query, [transaction_id], fetch_one=True)
+        result = await DatabaseQuery.execute_query(query, [transaction_id, user_id], fetch_one=True)
         return dict(result) if result else None
 
     @staticmethod

@@ -1,7 +1,7 @@
 # saras-trading-platform
 Saras multiuser trading platform
 
-A scalable, Docker + Kubernetes based trading system using a single Zerodha admin account via Lean, with portfolio and smallcase management for multiple users.
+A scalable, multi-broker trading platform for India and global markets. Broker connections are owned by individual users and execution is isolated by user, portfolio, broker account and paper/live mode. Customer orders are not pooled across accounts. The platform supports paper-first operation; live execution remains disabled unless explicitly enabled through the server-side `ENABLE_LIVE_TRADING` feature gate after the required operational and compliance approvals.
 
 ---------
 Latest commands to execute & run
@@ -101,7 +101,7 @@ On browser open - 127.0.0.1:8000/portfolio/status
 ---
 
 ### 5. `trade-executor/`
-**Function:** Consumes trade requests, consolidates them, and sends to Zerodha via Lean Engine using admin account  
+**Function:** Consumes validated execution intents and routes orders through the user's selected broker connection. Any aggregation is restricted to the same user, portfolio, execution run and broker account. 
 **Stack:** Python, Zerodha API, Lean Engine, Celery, RabbitMQ  
 **Input:** Trade jobs from queue  
 **Output:** Execution confirmation, transaction stored in DB  

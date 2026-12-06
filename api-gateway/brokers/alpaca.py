@@ -309,6 +309,11 @@ class AlpacaBroker(BaseBroker):
                 )
                 
                 order.filled_quantity = convert_to_decimal(order_data.get("filled_qty", 0))
+                if order_data.get("filled_avg_price") not in (None, ""):
+                    order.average_fill_price = convert_to_decimal(order_data["filled_avg_price"])
+                # Alpaca's order snapshot does not provide a dependable
+                # cumulative commission field; keep commission unset rather
+                # than inventing a fee value.
                 return order
             else:
                 raise OrderError("Failed to fetch order status", "alpaca", str(response.status_code))

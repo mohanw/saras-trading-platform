@@ -2,14 +2,15 @@
 from __future__ import annotations
 
 import logging
+import os
 import uuid
 from datetime import datetime, timezone
-from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
+from decimal import Decimal, InvalidOperation, ROUND_DOWN, ROUND_HALF_UP
 from typing import Any, Dict, List, Optional, Tuple
 import json
 
 from fastapi import HTTPException, status
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
@@ -19,6 +20,8 @@ from models import (
     ExecutionOrderStatus,
     ExecutionStatus,
     OrderType,
+    Portfolio,
+    PortfolioHolding,
     UserBrokerConnection,
     SmallcaseExecutionOrder,
     SmallcaseExecutionRun,
@@ -31,10 +34,12 @@ from services.broker_connection_service import BrokerConnectionService
 from services.order_aggregation_service import OrderAggregationService
 from services.rebalancing_db_service import RebalancingDBService
 from services.trading_service import TradingService
+from services.trade_execution_service import TradingExecutionService
 
 
 logger = logging.getLogger(__name__)
 logger.setLevel(logging.INFO)
+ZERO = Decimal("0")
 
 
 class SmallcaseExecutionService:
@@ -129,17 +134,37 @@ class SmallcaseExecutionService:
                 broker_connection.paper_trading if broker_connection else None,
             )
 
-            if execution_mode == ExecutionMode.LIVE and not broker_connection:
-                raise HTTPException(
-                    status_code=status.HTTP_400_BAD_REQUEST,
-                    detail="Live execution requires an active broker connection"
-                )
+            if execution_mode == ExecutionMode.LIVE:
+                if os.getenv("ENABLE_LIVE_TRADING", "false").lower() != "true":
+                    raise HTTPException(
+                        status_code=status.HTTP_403_FORBIDDEN,
+                        detail="Live Smallcase execution is disabled by the platform approval gate.",
+                    )
+                if (
+                    not broker_connection
+                    or broker_connection.status != "active"
+                    or uuid.UUID(str(broker_connection.user_id)) != user_uuid
+                    or bool(broker_connection.paper_trading)
+                ):
+                    raise HTTPException(
+                        status_code=status.HTTP_400_BAD_REQUEST,
+                        detail="Live execution requires an active, user-owned live broker connection",
+                    )
 
             use_broker = False
 
             if execution_mode == ExecutionMode.PAPER:
                 # Paper mode: Alpaca uses paper API, Zerodha uses simulation
                 if broker_connection and broker_connection.broker_type == 'alpaca':
+                    if (
+                        broker_connection.status != "active"
+                        or uuid.UUID(str(broker_connection.user_id)) != user_uuid
+                        or not bool(broker_connection.paper_trading)
+                    ):
+                        raise HTTPException(
+                            status_code=status.HTTP_400_BAD_REQUEST,
+                            detail="Alpaca paper execution requires an active, user-owned paper broker connection",
+                        )
                     use_broker = True  # Use Alpaca paper API
                 else:
                     use_broker = False  # Pure simulation for Zerodha
@@ -182,6 +207,7 @@ class SmallcaseExecutionService:
 
                 order = SmallcaseExecutionOrder(
                     execution_run_id=run.id,
+                    execution_run=run,
                     asset_id=asset_id,
                     symbol=suggestion.get("symbol"),
                     action=suggestion.get("action"),
@@ -405,6 +431,7 @@ class SmallcaseExecutionService:
         else:
             run.status = ExecutionStatus.FAILED
         run.completed_orders = completed
+        run.completed_at = datetime.now(timezone.utc)
 
         return {
             "mode": ExecutionMode.PAPER.value,
@@ -439,22 +466,26 @@ class SmallcaseExecutionService:
         logger.info(f"[Execution] Starting aggregated execution for {len(all_orders)} orders from {len(runs)} users")
 
         # Build investments lookup by user
-        investments_by_user = {}
+        investments_by_id = {}
         for run in runs:
-            # Get investment for this run
             result = await db.execute(
                 select(UserSmallcaseInvestment)
                 .options(selectinload(UserSmallcaseInvestment.broker_connection))
-                .where(UserSmallcaseInvestment.id == run.investment_id)
+                .where(
+                    UserSmallcaseInvestment.id == run.investment_id,
+                    UserSmallcaseInvestment.user_id == run.user_id,
+                )
             )
             investment = result.scalar_one_or_none()
             if investment:
-                investments_by_user[run.user_id] = investment
+                investments_by_id[investment.id] = investment
 
-        # Use aggregation service to execute orders
+        # The aggregation service receives investments keyed by their primary
+        # key so one user's multiple Smallcase investments cannot overwrite
+        # each other in a user-id keyed dictionary.
         try:
             aggregation_results = await OrderAggregationService.aggregate_and_execute_orders(
-                db, all_orders, stock_lookup, investments_by_user
+                db, all_orders, stock_lookup, investments_by_id
             )
 
             # Update run statuses based on results
@@ -516,6 +547,12 @@ class SmallcaseExecutionService:
         """
         logger.info(f"[Execution] Starting aggregated rebalance for {len(rebalance_requests)} users")
 
+        if os.getenv("ENABLE_LIVE_TRADING", "false").lower() != "true":
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Aggregated live execution is disabled by the platform. Enable it only after completing live-trading approval checks.",
+            )
+
         all_runs = []
         all_orders = []
 
@@ -531,9 +568,18 @@ class SmallcaseExecutionService:
                 execution_mode = investment.execution_mode or ExecutionMode.PAPER
                 broker_connection = investment.broker_connection
 
-                # Only proceed with live execution if we have broker connection
-                if execution_mode != ExecutionMode.LIVE or not broker_connection:
-                    logger.info(f"[Execution] Skipping aggregation for user {user_uuid} - not live mode or no broker")
+                # This entry point is live-only. The selected connection must
+                # be active, owned by this user and configured for live mode.
+                if execution_mode != ExecutionMode.LIVE:
+                    logger.info("[Execution] Skipping non-live investment for user %s", user_uuid)
+                    continue
+                if (
+                    broker_connection is None
+                    or broker_connection.status != "active"
+                    or uuid.UUID(str(broker_connection.user_id)) != user_uuid
+                    or bool(broker_connection.paper_trading)
+                ):
+                    logger.warning("[Execution] Rejecting account/mode mismatch for user %s", user_uuid)
                     continue
 
                 # Create execution run
@@ -560,6 +606,7 @@ class SmallcaseExecutionService:
 
                     order = SmallcaseExecutionOrder(
                         execution_run_id=run.id,
+                        execution_run=run,
                         asset_id=asset_id,
                         symbol=suggestion.get("symbol"),
                         action=suggestion.get("action"),
@@ -585,21 +632,28 @@ class SmallcaseExecutionService:
                 detail="No valid rebalance requests for aggregated execution"
             )
 
-        # Get stock composition for all smallcases involved
-        smallcase_ids = list(set(run.investment.smallcase_id for run in all_runs
-                                if hasattr(run, 'investment') or run.investment_id))
-
-        # For simplicity, get composition for first smallcase - in production,
-        # you might need to handle multiple smallcases differently
-        composition = await RebalancingDBService.get_smallcase_composition(
-            db, smallcase_ids[0] if smallcase_ids else None
-        )
-
-        stock_lookup = {
-            uuid.UUID(str(stock["stock_id"])): stock
-            for stock in composition.get("stocks", [])
-            if stock.get("stock_id")
-        }
+        # Load each Smallcase composition independently. A mixed batch must
+        # not silently price/normalize every user's orders from the first
+        # request's constituent universe.
+        stock_lookup = {}
+        for run in all_runs:
+            investment_result = await db.execute(
+                select(UserSmallcaseInvestment).where(
+                    UserSmallcaseInvestment.id == run.investment_id,
+                    UserSmallcaseInvestment.user_id == run.user_id,
+                )
+            )
+            investment = investment_result.scalar_one_or_none()
+            if investment is None:
+                continue
+            composition = await RebalancingDBService.get_smallcase_composition(
+                db, investment.smallcase_id
+            )
+            for stock in composition.get("stocks", []):
+                if not stock.get("stock_id"):
+                    continue
+                asset_id = uuid.UUID(str(stock["stock_id"]))
+                stock_lookup.setdefault(asset_id, stock)
 
         # Execute aggregated orders
         try:
@@ -644,103 +698,297 @@ class SmallcaseExecutionService:
         rebalance_summary: Optional[Dict[str, Any]],
         connection_is_paper: bool
     ) -> Dict[str, Any]:
+        """Execute Smallcase orders through the shared durable execution pipeline."""
         broker, _ = await BrokerConnectionService.ensure_broker_session(broker_connection)
 
         submitted = 0
         completed = 0
         skipped = 0
+        failed = 0
         results = []
 
         for order in orders:
+            transaction = None
+            broker_order_id = None
+            submission_counted = False
             stock_info = SmallcaseExecutionService._get_stock_info(order, stock_lookup)
             if not stock_info:
                 order.status = ExecutionOrderStatus.FAILED
                 order.details = {**(order.details or {}), "error": "Missing stock information"}
-                results.append({
-                    "order_id": str(order.id),
-                    "status": "failed",
-                    "error": "Missing stock information",
-                })
-                continue
-
-            amount_change, quantity, side = SmallcaseExecutionService._calculate_trade_amount(
-                order, stock_info, investment
-            )
-
-            if quantity <= 0:
-                order.status = ExecutionOrderStatus.SIMULATED
-                order.details = {**(order.details or {}), "note": "No quantity change required", "mode": "live"}
-                results.append({
-                    "order_id": str(order.id),
-                    "status": "skipped",
-                    "reason": "No quantity change required",
-                })
-                skipped += 1
+                failed += 1
+                results.append({"order_id": str(order.id), "status": "failed", "error": "Missing stock information"})
                 continue
 
             try:
-                broker_order = await broker.place_order(
-                    symbol=stock_info["symbol"],
-                    side=side,
-                    quantity=quantity,
-                    order_type=BrokerOrderType.MARKET,
+                # Re-price from the same account that will receive the order.
+                quote = await broker.get_market_data(str(stock_info["symbol"]))
+                quote = quote or {}
+                weight_change = Decimal(str(order.weight_change or ZERO))
+                side_quote = quote.get("ask_price") if weight_change > ZERO else quote.get("bid_price")
+                quote_price = (
+                    quote.get("last_price")
+                    or side_quote
+                    or quote.get("ask_price")
+                    or quote.get("bid_price")
                 )
+                if quote_price is None or Decimal(str(quote_price)) <= ZERO:
+                    raise ValueError("Broker did not return a valid execution reference price")
+                execution_price = Decimal(str(quote_price))
+                fresh_stock_info = {**stock_info, "current_price": execution_price}
 
-                submitted += 1
-                order.broker_order_id = broker_order.order_id
-                if broker_order.status == BrokerOrderStatus.FILLED:
-                    order.status = ExecutionOrderStatus.COMPLETED
-                    completed += 1
+                amount_change, quantity, side = SmallcaseExecutionService._calculate_trade_amount(
+                    order, fresh_stock_info, investment
+                )
+                if not broker.supports_fractional_shares():
+                    quantity = quantity.to_integral_value(rounding=ROUND_DOWN)
+
+                if quantity <= ZERO:
+                    order.status = ExecutionOrderStatus.SIMULATED
+                    order.details = {
+                        **(order.details or {}),
+                        "note": "No executable quantity remains after broker quantity normalization",
+                        "mode": "paper" if connection_is_paper else "live",
+                    }
+                    skipped += 1
+                    results.append({
+                        "order_id": str(order.id),
+                        "status": "skipped",
+                        "reason": "No executable quantity",
+                    })
+                    continue
+
+                portfolio_result = await db.execute(
+                    select(Portfolio)
+                    .where(
+                        Portfolio.id == investment.portfolio_id,
+                        Portfolio.user_id == investment.user_id,
+                    )
+                    .with_for_update()
+                    .execution_options(populate_existing=True)
+                )
+                portfolio = portfolio_result.scalar_one_or_none()
+                if portfolio is None:
+                    raise ValueError("Portfolio ownership could not be verified")
+                expected_mode = "paper" if connection_is_paper else "live"
+                if str(getattr(portfolio.trading_mode, "value", portfolio.trading_mode)).lower() != expected_mode:
+                    raise ValueError("Portfolio trading mode does not match the broker execution environment")
+
+                notional = quantity * execution_price
+                reserved_cash = ZERO
+                transaction_type = TransactionType.BUY if side == OrderSide.BUY else TransactionType.SELL
+
+                if transaction_type == TransactionType.BUY:
+                    available_cash = Decimal(str(portfolio.cash_balance or ZERO))
+                    if available_cash < notional:
+                        raise ValueError("Insufficient portfolio cash balance")
+                    portfolio.cash_balance = available_cash - notional
+                    reserved_cash = notional
                 else:
-                    order.status = ExecutionOrderStatus.SUBMITTED
+                    holding_result = await db.execute(
+                        select(PortfolioHolding)
+                        .where(
+                            PortfolioHolding.portfolio_id == portfolio.id,
+                            PortfolioHolding.asset_id == order.asset_id,
+                        )
+                        .with_for_update()
+                        .execution_options(populate_existing=True)
+                    )
+                    holding = holding_result.scalar_one_or_none()
+                    available_quantity = Decimal(str(holding.quantity or ZERO)) if holding else ZERO
+                    outstanding_result = await db.execute(
+                        select(func.coalesce(
+                            func.sum(TradingTransaction.quantity - TradingTransaction.filled_quantity),
+                            ZERO,
+                        )).where(
+                            TradingTransaction.portfolio_id == portfolio.id,
+                            TradingTransaction.asset_id == order.asset_id,
+                            TradingTransaction.transaction_type == TransactionType.SELL,
+                            TradingTransaction.status.in_([TransactionStatus.PENDING, TransactionStatus.PARTIAL]),
+                        )
+                    )
+                    outstanding_quantity = Decimal(str(outstanding_result.scalar_one() or ZERO))
+                    if available_quantity - outstanding_quantity < quantity:
+                        raise ValueError("Insufficient unreserved portfolio position quantity")
 
-                order.details = {
-                    **(order.details or {}),
-                    "mode": "live",
-                    "quantity": str(quantity),
-                    "amount": str(amount_change),
-                    "broker_order_status": broker_order.status.value if hasattr(broker_order.status, "value") else broker_order.status,
-                    "paper_connection": connection_is_paper,
-                }
-
-                trading_txn = TradingTransaction(
+                transaction = TradingTransaction(
                     user_id=investment.user_id,
                     portfolio_id=investment.portfolio_id,
                     asset_id=order.asset_id,
                     broker_connection_id=broker_connection.id,
                     execution_run_id=run.id,
-                    transaction_type=TransactionType.BUY if side == OrderSide.BUY else TransactionType.SELL,
+                    transaction_type=transaction_type,
                     quantity=quantity,
-                    price_per_unit=Decimal(str(stock_info.get("current_price", 0))),
-                    total_amount=amount_change,
-                    fees=Decimal("0"),
-                    net_amount=amount_change,
-                    status=TransactionStatus.EXECUTED if order.status == ExecutionOrderStatus.COMPLETED else TransactionStatus.PENDING,
+                    filled_quantity=ZERO,
+                    reserved_cash=reserved_cash,
+                    price_per_unit=execution_price,
+                    total_amount=notional,
+                    fees=ZERO,
+                    net_amount=notional if transaction_type == TransactionType.BUY else notional,
+                    status=TransactionStatus.PENDING,
                     order_type=OrderType.MARKET,
                     notes=f"Smallcase rebalance run {run.id}",
-                    external_transaction_id=order.broker_order_id,
-                    broker_order_id=order.broker_order_id,
                 )
-                db.add(trading_txn)
+                db.add(transaction)
+                # Commit the intent and reservations before any broker request.
+                await db.commit()
+                await db.refresh(transaction)
 
-                results.append({
-                    "order_id": str(order.id),
-                    "broker_order_id": broker_order.order_id,
-                    "status": order.status.value if hasattr(order.status, "value") else order.status,
-                })
+                try:
+                    submission = await TradingExecutionService.submit_order(
+                        session=db,
+                        transaction=transaction,
+                        broker=broker,
+                        submission_payload={
+                            "symbol": str(stock_info["symbol"]),
+                            "side": side,
+                            "quantity": quantity,
+                            "order_type": BrokerOrderType.MARKET,
+                        },
+                    )
+                    broker_order_id = submission.broker_order_id
+                    await db.commit()
+                    submitted += 1
+                    submission_counted = True
+                except Exception as submit_exc:
+                    transaction.notes = (
+                        (transaction.notes or "")
+                        + f" | SUBMISSION_OUTCOME_UNKNOWN: {type(submit_exc).__name__}"
+                    ).strip(" |")
+                    await db.commit()
+                    order.status = ExecutionOrderStatus.SUBMITTED
+                    order.details = {
+                        **(order.details or {}),
+                        "mode": "paper" if connection_is_paper else "live",
+                        "quantity": str(quantity),
+                        "amount": str(notional),
+                        "transaction_id": str(transaction.id),
+                        "execution_error": "Broker submission outcome is unknown; do not resubmit automatically",
+                    }
+                    results.append({
+                        "order_id": str(order.id),
+                        "transaction_id": str(transaction.id),
+                        "status": "submitted_unknown",
+                    })
+                    submitted += 1
+                    submission_counted = True
+                    continue
+
+                # Poll once for the broker's authoritative state. Failure to poll
+                # does not trigger a second submission; the persisted order id
+                # remains available to the reconciliation worker/API.
+                try:
+                    broker_order = await broker.get_order_status(str(broker_order_id))
+                    broker_status_value = str(
+                        getattr(getattr(broker_order, "status", ""), "value", getattr(broker_order, "status", ""))
+                    ).lower()
+                    reported_filled = Decimal(str(getattr(broker_order, "filled_quantity", ZERO) or ZERO))
+                    if reported_filled > ZERO or broker_status_value in {
+                        "partially_filled", "cancelled", "canceled", "rejected", "expired"
+                    }:
+                        transaction = await TradingExecutionService.reconcile_order(
+                            session=db,
+                            transaction_id=transaction.id,
+                            broker_order=broker_order,
+                        )
+                    elif broker_status_value == "filled":
+                        transaction.notes = (
+                            (transaction.notes or "")
+                            + " | BROKER_FILL_REQUIRES_RECONCILIATION: missing confirmed filled quantity"
+                        ).strip(" |")
+                        await db.commit()
+
+                    transaction_status = str(
+                        getattr(transaction.status, "value", transaction.status)
+                    ).lower()
+                    if transaction_status == TransactionStatus.EXECUTED.value:
+                        order.status = ExecutionOrderStatus.COMPLETED
+                        completed += 1
+                    elif transaction_status in {
+                        TransactionStatus.FAILED.value, TransactionStatus.CANCELLED.value
+                    } and Decimal(str(transaction.filled_quantity or ZERO)) <= ZERO:
+                        order.status = ExecutionOrderStatus.FAILED
+                        failed += 1
+                    else:
+                        order.status = ExecutionOrderStatus.SUBMITTED
+
+                    order.details = {
+                        **(order.details or {}),
+                        "mode": "paper" if connection_is_paper else "live",
+                        "quantity": str(quantity),
+                        "amount": str(notional),
+                        "transaction_id": str(transaction.id),
+                        "broker_order_id": str(broker_order_id),
+                        "broker_order_status": broker_status_value,
+                        "filled_quantity": str(transaction.filled_quantity or ZERO),
+                        "average_fill_price": (
+                            str(transaction.average_fill_price)
+                            if transaction.average_fill_price is not None else None
+                        ),
+                    }
+                    results.append({
+                        "order_id": str(order.id),
+                        "transaction_id": str(transaction.id),
+                        "broker_order_id": str(broker_order_id),
+                        "status": order.status.value,
+                        "filled_quantity": str(transaction.filled_quantity or ZERO),
+                    })
+                except Exception as poll_exc:
+                    transaction.notes = (
+                        (transaction.notes or "")
+                        + f" | RECONCILIATION_REQUIRED: {type(poll_exc).__name__}"
+                    ).strip(" |")
+                    await db.commit()
+                    order.status = ExecutionOrderStatus.SUBMITTED
+                    order.details = {
+                        **(order.details or {}),
+                        "mode": "paper" if connection_is_paper else "live",
+                        "quantity": str(quantity),
+                        "transaction_id": str(transaction.id),
+                        "broker_order_id": str(broker_order_id),
+                        "execution_error": "Broker status poll failed; persisted order is awaiting reconciliation",
+                    }
+                    results.append({
+                        "order_id": str(order.id),
+                        "transaction_id": str(transaction.id),
+                        "broker_order_id": str(broker_order_id),
+                        "status": "submitted",
+                    })
 
             except Exception as exc:
-                order.status = ExecutionOrderStatus.FAILED
-                order.details = {**(order.details or {}), "error": str(exc), "mode": "live"}
+                if transaction is None:
+                    order.status = ExecutionOrderStatus.FAILED
+                    failed += 1
+                else:
+                    # A broker-side action may already have occurred. Preserve
+                    # the intent and reservation for explicit reconciliation.
+                    try:
+                        transaction.notes = (
+                            (transaction.notes or "")
+                            + f" | EXECUTION_OUTCOME_UNKNOWN: {type(exc).__name__}"
+                        ).strip(" |")
+                        await db.commit()
+                    except Exception:
+                        await db.rollback()
+                    order.status = ExecutionOrderStatus.SUBMITTED
+                    if not submission_counted:
+                        submitted += 1
+                order.details = {
+                    **(order.details or {}),
+                    "error": str(exc),
+                    "mode": "paper" if connection_is_paper else "live",
+                    "transaction_id": str(transaction.id) if transaction is not None else None,
+                    "broker_order_id": broker_order_id,
+                }
                 results.append({
                     "order_id": str(order.id),
-                    "status": "failed",
+                    "transaction_id": str(transaction.id) if transaction is not None else None,
+                    "status": "submitted" if transaction is not None else "failed",
                     "error": str(exc),
                 })
 
         if completed + skipped == len(orders):
             run.status = ExecutionStatus.COMPLETED
-        elif submitted > 0:
+        elif submitted > 0 or completed > 0:
             run.status = ExecutionStatus.SUBMITTED
         else:
             run.status = ExecutionStatus.FAILED
@@ -748,11 +996,12 @@ class SmallcaseExecutionService:
         run.completed_orders = completed
 
         return {
-            "mode": ExecutionMode.LIVE.value if not connection_is_paper else ExecutionMode.PAPER.value,
+            "mode": ExecutionMode.PAPER.value if connection_is_paper else ExecutionMode.LIVE.value,
             "type": "broker_paper_execution" if connection_is_paper else "live_execution",
             "submitted_orders": submitted,
             "completed_orders": completed,
             "skipped_orders": skipped,
+            "failed_orders": failed,
             "rebalance": rebalance_summary or {},
             "orders": results,
             "paper_connection": connection_is_paper,
