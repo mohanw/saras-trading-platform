@@ -47,7 +47,8 @@ async def main_async() -> None:
         await admin.close()
 
     smoke_url = admin_url.rsplit("/", 1)[0] + "/saras_migration_smoke"
-    engine = create_async_engine(smoke_url)
+    smoke_async_url = base_url.rsplit("/", 1)[0] + "/saras_migration_smoke"
+    engine = create_async_engine(smoke_async_url)
     try:
         async with engine.begin() as connection:
             await connection.run_sync(Base.metadata.create_all)
