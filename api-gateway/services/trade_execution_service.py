@@ -378,8 +378,23 @@ class TradingExecutionService:
             )
             await session.flush()
 
+        if not transaction.broker_order_id:
+            raise ValueError("A persisted broker order identifier is required to reconcile a broker fill")
+
+        asset_result = await session.execute(
+            select(Asset.symbol).where(Asset.id == transaction.asset_id)
+        )
+        asset_symbol = asset_result.scalar_one_or_none()
+        if not asset_symbol:
+            raise ValueError("Transaction asset could not be resolved for broker fill reconciliation")
+
+        expected_side = (
+            "buy" if transaction.transaction_type == TransactionType.BUY else "sell"
+        )
         snapshot = SimpleNamespace(
             order_id=transaction.broker_order_id,
+            symbol=str(asset_symbol).upper(),
+            side=expected_side,
             quantity=transaction.quantity,
             filled_quantity=filled_quantity,
             average_fill_price=fill_price,
