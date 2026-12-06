@@ -235,6 +235,7 @@ class TradeQueueService:
         )
 
         inserted_id = result.scalar_one_or_none()
+        existing_status = QueuedOrderStatus.QUEUED.value
         if inserted_id is None:
             # The partial unique index protects against an enqueue writer that
             # does not take the advisory lock. Re-read and fail closed.
