@@ -140,6 +140,51 @@ class TradeQueueService:
             raise ValueError("Zero weight-change orders should not be queued")
 
         now = datetime.now(timezone.utc)
+        execution_order_uuid = uuid.UUID(str(execution_order.id))
+
+        # Serialize enqueue attempts for this execution order even when an
+        # earlier legacy row is quarantined and therefore outside the active
+        # partial unique index.
+        await db.execute(
+            text("SELECT pg_advisory_xact_lock(hashtextextended(:execution_order_id, 0))"),
+            {"execution_order_id": str(execution_order_uuid)},
+        )
+        existing_result = await db.execute(
+            text("""
+                SELECT id, status
+                FROM trade_queue
+                WHERE execution_order_id = CAST(:execution_order_id AS uuid)
+                ORDER BY queued_at DESC, id DESC
+                LIMIT 1
+            """),
+            {"execution_order_id": execution_order_uuid},
+        )
+        existing_row = existing_result.first()
+        if existing_row is not None:
+            inserted_id = existing_row.id
+            existing_status = str(existing_row.status)
+            if existing_status not in {
+                QueuedOrderStatus.QUEUED.value,
+                QueuedOrderStatus.BATCHED.value,
+                QueuedOrderStatus.EXECUTING.value,
+                QueuedOrderStatus.SUBMITTED.value,
+                QueuedOrderStatus.PARTIALLY_FILLED.value,
+            }:
+                raise ValueError("This execution order already has a terminal or quarantined queue record and cannot be re-queued")
+            execution_order.status = (
+                ExecutionOrderStatus.PENDING
+                if existing_status in {QueuedOrderStatus.QUEUED.value, QueuedOrderStatus.BATCHED.value}
+                else ExecutionOrderStatus.SUBMITTED
+            )
+            execution_order.details = {
+                **(execution_order.details or {}),
+                "queue_id": str(inserted_id),
+                "execution_mode": execution_mode,
+                "broker_connection_id": str(connection.id),
+            }
+            await db.flush()
+            return str(inserted_id)
+
         queue_id = uuid.uuid4()
         metadata = {
             **(execution_order.details or {}),
@@ -162,12 +207,14 @@ class TradeQueueService:
                     :scheduled_execution_at, :broker_type, :execution_mode,
                     :order_type, CAST(:metadata AS jsonb)
                 )
-                ON CONFLICT (execution_order_id) DO NOTHING
+                ON CONFLICT (execution_order_id)
+                WHERE status IN ('queued', 'batched', 'executing', 'submitted', 'partially_filled')
+                DO NOTHING
                 RETURNING id
             """),
             {
                 "id": queue_id,
-                "execution_order_id": uuid.UUID(str(execution_order.id)),
+                "execution_order_id": execution_order_uuid,
                 "user_id": uuid.UUID(str(run.user_id)),
                 "execution_run_id": uuid.UUID(str(run.id)),
                 "investment_id": uuid.UUID(str(investment.id)),
@@ -188,32 +235,33 @@ class TradeQueueService:
         )
 
         inserted_id = result.scalar_one_or_none()
-        existing_status = QueuedOrderStatus.QUEUED.value
         if inserted_id is None:
+            # The partial unique index protects against an enqueue writer that
+            # does not take the advisory lock. Re-read and fail closed.
             existing_result = await db.execute(
-                text("SELECT id, status FROM trade_queue WHERE execution_order_id = CAST(:execution_order_id AS uuid)"),
-                {"execution_order_id": uuid.UUID(str(execution_order.id))},
+                text("""
+                    SELECT id, status
+                    FROM trade_queue
+                    WHERE execution_order_id = CAST(:execution_order_id AS uuid)
+                    ORDER BY queued_at DESC, id DESC
+                    LIMIT 1
+                """),
+                {"execution_order_id": execution_order_uuid},
             )
             existing_row = existing_result.first()
-            if existing_row is not None:
-                inserted_id = existing_row.id
-                existing_status = str(existing_row.status)
-        if inserted_id is None:
-            raise RuntimeError("Queue insert did not return an id and no existing queue row was found")
-        if existing_status not in {
-            QueuedOrderStatus.QUEUED.value,
-            QueuedOrderStatus.BATCHED.value,
-            QueuedOrderStatus.EXECUTING.value,
-            QueuedOrderStatus.SUBMITTED.value,
-            QueuedOrderStatus.PARTIALLY_FILLED.value,
-        }:
-            raise ValueError("This execution order already has a terminal or quarantined queue record and cannot be re-queued")
-
-        execution_order.status = (
-            ExecutionOrderStatus.PENDING
-            if existing_status in {QueuedOrderStatus.QUEUED.value, QueuedOrderStatus.BATCHED.value}
-            else ExecutionOrderStatus.SUBMITTED
-        )
+            if existing_row is None:
+                raise RuntimeError("Queue insert conflicted but no existing queue row was found")
+            existing_status = str(existing_row.status)
+            if existing_status not in {
+                QueuedOrderStatus.QUEUED.value,
+                QueuedOrderStatus.BATCHED.value,
+                QueuedOrderStatus.EXECUTING.value,
+                QueuedOrderStatus.SUBMITTED.value,
+                QueuedOrderStatus.PARTIALLY_FILLED.value,
+            }:
+                raise ValueError("A quarantined or terminal queue record prevents resubmission")
+            inserted_id = existing_row.id
+        execution_order.status = ExecutionOrderStatus.PENDING
         execution_order.details = {
             **(execution_order.details or {}),
             "queue_id": str(inserted_id),
